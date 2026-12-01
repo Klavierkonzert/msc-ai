@@ -1,0 +1,9 @@
+# Local virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Jupyter
+.ipynb_checkpoints/

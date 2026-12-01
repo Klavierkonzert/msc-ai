@@ -1,11 +1,12 @@
 import colorsys
-from pathlib import Path
 import matplotlib.colors as mcolors
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from typing import Optional
+
+from .utils import closest_weekday, resolve_week_period
 
 DEFAULT_CMAP = plt.get_cmap("tab10")
 def get_sizes(n: int):
@@ -154,35 +155,6 @@ def diurnal_profiles(datasets: list[pd.DataFrame],
 
 
 ########################################## zoomed-in profiles #####################
-def _closest_weekday(date: pd.Timestamp, target_dayofweek: int = 0) -> pd.Timestamp:
-    """Return the date closest to ``date`` (within +-3 days) with ``dayofweek == target_dayofweek``."""
-    diff = (target_dayofweek - date.dayofweek) % 7
-    if diff > 3:
-        diff -= 7
-    return date + pd.Timedelta(days=diff)
-
-
-def _resolve_zoom_period(datasets, zoom_period:Optional[tuple[str,str]]=None) -> tuple[pd.Timestamp,pd.Timestamp]:
-    """Helper function for `zoom_datasets` that resolves the zoom period.
-    If zoom_period is None, a random Monday-to-Monday week will be selected from the overlapping range of all datasets.
-    Returns:
-        tuple[pd.Timestamp, pd.Timestamp]: The start and end timestamps of the zoom period.
-    """
-    if zoom_period is not None:
-        zoom_start, zoom_end = pd.Timestamp(zoom_period[0]), pd.Timestamp(zoom_period[1])
-    else:
-        earliest = max(df.index.min() for df in datasets).ceil("D")
-        latest   = min(df.index.max() for df in datasets).floor("D")
-        max_start = latest - pd.Timedelta(days=7)
-        first_monday = earliest + pd.Timedelta(days=(-earliest.dayofweek) % 7)
-        last_monday = max_start - pd.Timedelta(days=max_start.dayofweek)
-        if last_monday < first_monday:
-            raise ValueError(f"Overlapping range ({earliest.date()} to {latest.date()}) does not contain a full Mon-Mon week.")
-        offset_days = int(np.random.default_rng().integers(0, (max_start - earliest).days + 1))
-        candidate   = earliest + pd.Timedelta(days=offset_days)
-        zoom_start  = min(max(_closest_weekday(candidate, target_dayofweek=0), first_monday), last_monday)
-        zoom_end    = zoom_start + pd.Timedelta(days=7)
-    return zoom_start, zoom_end
 
 def _shade_color(color, lightness_shift: float) -> tuple[float, float, float]:
     """Return a lighter (>0) or darker (<0) RGB shade of ``color``."""
@@ -197,12 +169,12 @@ def _shade_color(color, lightness_shift: float) -> tuple[float, float, float]:
 def _closest_dow_start(zoom_start: pd.Timestamp, target_year: int) -> pd.Timestamp:
     """Return the date in ``target_year`` closest to ``zoom_start``'s calendar date with the same day of week."""
     nominal = zoom_start + pd.DateOffset(years=target_year - zoom_start.year)
-    return _closest_weekday(nominal, zoom_start.dayofweek)
+    return closest_weekday(nominal, zoom_start.dayofweek)
 
 
 def _zoom_yearly_subplot(df: pd.DataFrame, ax: plt.Axes, zoom_start: pd.Timestamp, zoom_end: pd.Timestamp, base_color) -> None:
     """Plot weekday-aligned slices across all available years on ``ax``."""
-    name = df.attrs["name"]
+    name = df.attrs.get("name", "Series")
     window_span = zoom_end - zoom_start # e.g. one week
     year_slices = []
     for year in range(df.index.year.min(), df.index.year.max() + 1):
@@ -232,7 +204,7 @@ def _zoom_yearly_subplot(df: pd.DataFrame, ax: plt.Axes, zoom_start: pd.Timestam
     ax.set_title(f"{name}", fontsize=12, fontweight="bold")
 
 
-def zoom_datasets(datasets, zoom_period:Optional[tuple[str,str]]=None, yearly:bool=False, 
+def zoom_datasets(datasets, zoom_period: Optional[tuple[str, ...]] = None, yearly: bool = False, 
                     title: str="Zoomed-In High-Resolution Sample (15-min Intervals)", figsize=(14, 9), cmap=DEFAULT_CMAP):
     """Plot series zoomed in.
     Args:
@@ -244,7 +216,7 @@ def zoom_datasets(datasets, zoom_period:Optional[tuple[str,str]]=None, yearly:bo
     """
     nrows, ncols = get_sizes(len(datasets))
     fig, axes = plt.subplots(nrows, ncols, figsize=figsize, squeeze=False)
-    zoom_start, zoom_end = _resolve_zoom_period(datasets, zoom_period)
+    zoom_start, zoom_end = resolve_week_period(datasets, zoom_period)
 
     for idx, ax in enumerate(axes.flat):
         if idx >= len(datasets):
@@ -252,7 +224,7 @@ def zoom_datasets(datasets, zoom_period:Optional[tuple[str,str]]=None, yearly:bo
             continue
 
         df = datasets[idx]
-        name = df.attrs["name"]
+        name = df.attrs.get("name", f"Dataset {idx + 1}")
         base_color = cmap(idx % 10)
 
         if yearly:
