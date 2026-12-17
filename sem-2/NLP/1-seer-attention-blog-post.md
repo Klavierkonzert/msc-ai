@@ -8,7 +8,7 @@ This section introduces modern approaches to **Exact Attention** used in LLMs fr
 
 Given an input prompt sequence of length $t_0$, **LLM inference** in decoders tracks two phases:
 
-0. **Prefilling** - the phase right before generating the first output token, which constructs KV cache out of prompt tokens, employing casual **masked self-attention**. Prompt tokens are mapped to the key, query and value projections (stacked into matrices $\mathbf{Q}_0, \mathbf{K}_0, \mathbf{V}_0 \in \mathbb{R}^{t_0 \times d}$). Since the whole sequence is already known, attention is calculated **in parallel** as the whole bulk. $K_0$ and $V_0$ are then kept in GPU memory (HBM) so that they don't have to be recomputed again, while query matrix $\mathbf{Q}_0$ is discarded. _In encoder-decoder architectures this step also includes *cross-attention*_. Finally, the last token is fed to the model's head to sample the first token. The next tokens's key and value representations are appended to $\mathbf{K}_0, \mathbf{V}_0$.
+0. **Prefilling** - the phase right before generating the first output token, which constructs KV cache out of prompt tokens, employing casual **masked self-attention**. Prompt tokens are mapped to the key, query and value projections (stacked into matrices $\mathbf{Q}_0, \mathbf{K}_0, \mathbf{V}_0 \in \mathbb{R}^{t_0 \times d}$). Since the whole sequence is already known, attention is calculated **in parallel** as the whole bulk. $K_0$ and $V_0$ are then kept in GPU memory (HBM) so that they don't have to be recomputed again, while query matrix $\mathbf{Q}_0$ is discarded. _In encoder-decoder architectures this step also includes *cross-attention*_. Finally, the last token is fed to the model's head to sample the first token. The next tokens's key and value representations are appended to $\mathbf{K}_0, \mathbf{V}`_0$.
 
 1. **Decoding**: a newly output token $\tau_t$ attends to keys and values $\mathbf{K}_t, \mathbf{V}_t$ of the processed sequence so far (**_prefix_**), indexed from $-t_0$ to $t$, and the next token $\tau_{t+1}$ is sampled. The autoregressive nature of this phase is exactly what makes it difficult to parallelize, in contrast to other attention layers, and one cannot simply calculate attention for the whole sequence. 
 
@@ -78,7 +78,7 @@ $$\alpha = \frac{d^2H+Hd}{H/g} \approx g$$
 
 
 ## Flash Attention
-This attention implementation, introduced in [Dao et al. (2022)](https://arxiv.org/abs/2205.14135), provides further optimization by making attention algorithm IO-aware by accounting read-write overhead between different GPU memory layers (SRAM, HBM).
+**Flash Attention (FA)** is an attention implementation kernel, introduced in [Dao et al. (2022)](https://arxiv.org/abs/2205.14135), provides further optimization by making attention algorithm IO-aware by accounting read-write overhead between different GPU memory layers (SRAM, HBM).
 
 The core idea - to **tile the matrices**, keep intermediate values in fast on-chip memory (SRAM, registers) and compute attention block by block, while **accumulating softmax** statistics gradually. This moves overhead from attention computations to KV cache access.
 
@@ -91,20 +91,22 @@ $$
 \equiv \frac{\operatorname{\mathbf{exp}}(\mathbf{q}_t  \mathbf{K}_t^\mathbf{T} - m_t \ \mathbf{1}_{1\times t})}{l_{t-1} \underbrace{\exp(m_{t-1}-m_t)}_{\text{rescaling the sum}} + \exp(\mathbf{q}_t \mathbf{k}_t^\mathbf{T} - m_t)} \in \mathbb{R}^{1\times t} \tag{4}
 $$
 
-where here and below bold $\operatorname{\mathbf{exp}}: \mathbb{R}^t \rarr \mathbb{R}^t$ exponentiates each input vector's entry independently; $m_t$ is a recursively updated maximum attention score, introduced for numerical stability (to prevent overflow):
+where here and below bold $\operatorname{\mathbf{exp}}: \mathbb{R}^{1\times t} \rarr \mathbb{R}^{1\times t}$ exponentiates each input row-vector's entry independently; $\mathbf{1}_{1\times t}$ is a row-vector of ones; $m_t$ is a recursively updated maximum attention score, introduced for numerical stability (to prevent overflow):
 $$m_t := \max(m_{t-1}, \mathbf{q}_t  \mathbf{k}_t^\mathbf{T}),\ m_0:=-\infty$$ 
 
-and $l_t$ is a recursively updated sum of exponents, $l_0:=0$. Both statistics are scalar numbers, which can be updated in parallel. This algorithm reduces computation cost from $\mathcal{O}(N^2)$ to $\mathcal{O}(N)$ _wrt. sequence length_ while leaving space complexity unchanged.
+and $l_t$ is a recursively updated sum of exponents, $l_0:=0$. Both statistics are scalar numbers, which can be updated in parallel. This algorithm does not change calculation complexity, but decreases number of accesses to HBM from $\mathcal{O}(N^2)$ to $\mathcal{O}(N)$ _wrt. sequence length_ while leaving space complexity unchanged.
 
 Hence the idea behind the algorithm, presented in [Milakow and Gimelshein (2018)](https://arxiv.org/abs/1805.02867), is to store running maximum score and sum of exponents, while updating when necessary.
 
-### _Lazy_ Attention
+### Lazy Attention
 Introduced in [Rabe and Staats (2022)](https://arxiv.org/abs/2112.05682), this implementation modifies attention calculation by recursively updating the attention sum, while moving division by normalization term $\exp(m_i)$ to the very end of the computation. 
 
 Applying this idea to the online softmax formula [above](#online-softmax), one obtains an expression for _lazy_ self-attention for the last token:
 
-$$\displaystyle \mathbf{a}_t = \frac{\overbrace{\displaystyle\sum_{j=-t_0}^{t} \exp(\mathbf{q}_i \mathbf{k}_{j}^\mathbf{T}) \mathbf{v}_j}^{\text{running sum } \mathbf s_t}}{\underbrace{\displaystyle\sum_{j''=-t_0}^t \exp(\mathbf{q}_t \mathbf{k}_{j''}^\mathbf{T})}_{l'_t \text{ (not normalized } l_t\text{)}}} \equiv \frac{\mathbf{s}_{t-1}\overbrace{\exp(m_{t-1}-m_t)}^{\text{rescaling old } \mathbf{s}} + \mathbf{v}_t \exp(\mathbf{q}_t\mathbf{k}_t^\mathbf{T} - m_t)}
-{l'_{t-1} + \exp(\mathbf{q}_t \mathbf{k}_t^\mathbf{T} - m_t)} \tag{5}$$
+$$\displaystyle \mathbf{a}_t = \frac{\overbrace{\displaystyle\sum_{j=-t_0}^{t} \exp(\mathbf{q}_i \mathbf{k}_{j}^\mathbf{T}) \mathbf{v}_j}^{\text{running sum } \mathbf s_t}}{\underbrace{\displaystyle\sum_{j''=-t_0}^t \exp(\mathbf{q}_t \mathbf{k}_{j''}^\mathbf{T})}_{l'_t \text{ (not normalized } l_t\text{)}}} \equiv \frac{\mathbf{s}_{t-1}\overbrace{\exp(m_{t-1}-m_t)}^{\text{rescaling old } \mathbf{s}} +\exp(\mathbf{q}_t\mathbf{k}_t^\mathbf{T} - m_t)  \mathbf{v}_t }
+{l'_{t-1} + \exp(\mathbf{q}_t \mathbf{k}_t^\mathbf{T} - m_t)} = \frac{\text{updatable } \mathbf{s}_t}{\text{updatable } l_t}\ \ \tag{5}$$
+
+<!-- overbrace exp qk-m_t as p - will be used later -->
 
 Where the sum in the numerator $\mathbf{s}_t \in \mathbb{R}^d,\ \mathbf{s}_0:=\mathbf{0}$ is calculated recursively, and $l'_t,\ m_t$ are calculated in the similar manner as above.
 
@@ -112,21 +114,56 @@ By storing attention sum $\mathbf{s}_t$ in on-chip memory, this attention algori
 
 In modern **attention kernels**, e.g. in **Flash attention** family, the operations of updating $l_t$, $m_t$ and $\mathbf{s}_t$ are fused with matrix multiplications inside kernels to fully utilize GPU gates.
 
-### Blocked Attention
+### Blocked Computation
 Each output row of attention only needs a corresponding row of $Q$ matrix and all $K, V$  (see [**Eq. (2)**](#last-row-attention)), thus one could split these matrices into blocks and iterate over blocks: load one $Q$ block and one $K/V$ block into SRAM, compute intermediate scores, accumulate the output partially and repeat.
+
+The algorithm is precisely described and illustrated [in this blog](https://astralord.github.io/posts/transformer-inference-optimization-toolset/#flashattention). The purpose of this section is to make described relationships more explicit by building parallels with the much simpler algorithm for lazy attention [above](#lazy-attention). The algorithm presented below represents the second version of Flash Attention.
+
+Firstly, matrices are blocked as follows:
 
 0) During **prefilling** phase, $\mathbf{Q}$ is split into $\lceil t_0/B\rceil$ blocks and $\mathbf{K}, \mathbf{V}$ are split into $\lceil t_0/B_{KV}\rceil$ along sequence dimension (rowwise) to fit to SRAM. 
 1) In **decoding** phase $Q$ may be split into blocks of size $1$, of size equal to the number of generated tokens (**chunked decoding** or **speculative decoding**) or number of stacked tokens $g$ of Q-group in case of [**GQA**](#gqa).
 
-Then inside two nested loops - over blocks of $K,V$ and $Q$ the attention, calculated for the blocks $\mathbf{Q}_i$ and $\mathbf{K}_j,\mathbf{V}_j$ at each step $i,j$ with indexing over blocks and dropped normalisation term, looks like this:
+Then inside two nested loops - over blocks of $Q$ and $K,V$, the attention, calculated for the blocks $\mathbf{Q}_{\# i}:=[\mathbf{q}^T_{iB},\dots,\mathbf{q}^T_{(i+1)B-1}]^T$ and $\mathbf{K}_{\#j},\mathbf{V}_{\#j}$ (defined analagously) at each step $i,j$ with indexing over blocks (indicated using hash) and dropped normalisation term, looks like this:
 
-$$\mathbf{A}_{ij}= \displaystyle\sum_{j'=1}^j \left[\exp(\mathbf{Q}_i \mathbf{K}_{j'}^\mathbf{T} - \mathbf{m}_{ij}) \overbrace{\operatorname{diag}^{-1}}^{\text{division}}(\underbrace{\sum_{j''=1}^{j} \operatorname{rowsum}\exp(\mathbf{Q}_i \mathbf{K}_{j''}^\mathbf{T} - \mathbf{m}_{ij})}_{\mathbf{l}_{ij}}) \  \mathbf{V}_{j'}\right]$$
+$$\mathbf{O}_{ij}= \displaystyle\sum_{j'=1}^j \left[\overbrace{\operatorname{\mathbf{exp}}(\mathbf{Q}_{\#i} \mathbf{K}_{\#j'}^\mathbf{T} - \mathbf{m}_{ij})}^{\mathbf{P}_{ij'}} \overbrace{\operatorname{diag}^{-1}}^{\text{rowwise division}}(\underbrace{\sum_{j''=1}^{j} \operatorname{rowsum}\operatorname{\mathbf{exp}}(\mathbf{Q}_{\#i} \mathbf{K}_{\#j''}^\mathbf{T} - \mathbf{m}_{ij})}_{\mathbf{l}_{ij}}) \  \mathbf{V}_{\#j'}\right] \in \mathbb{R}^{B\times B_{KV}} \tag{6}$$ 
 
-This sum over $j'=1...j$ is **computed recursively** by rescaling old computations and summing up each new contribution as follows:
-$$\mathbf{A}_{ij} = \operatorname{diag}^{-1}(..) \left[\operatorname{diag}(..)\operatorname{\mathbf{exp}}(..) \mathbf{A}_{i,j-1} + \underbrace{\operatorname{\mathbf{exp}}(..) \operatorname{\mathbf{exp}}(...) \mathbf{V}_j}_{\text{new contribution}} \right] $$
+where $\operatorname{\mathbf{exp}}: \mathbb{R}^{B\times B_{KV}} \rarr  \mathbb{R}^{B\times B_{KV}}$ exponentiates its input matrix's entries independently; $\mathbf{l}_{ij}\in \mathbb{R}^{1 \times B}$ is accumulated sum of block's sums of exponents; $\mathbf{m}_{ij}=\displaystyle\max_{j^*\le j}\operatorname{rowmax}(\mathbf{Q}_{\#i}\mathbf{K}_{\#j^*}^\mathbf{T})\in \mathbb{R}^{1\times B}$ is running rowmax up to block $\#j$.
 
-The algorithm is precisely described and illustrated [in this blog](https://astralord.github.io/posts/transformer-inference-optimization-toolset/#flashattention).
+These two sums over $j', j''=1...j$ are **computed recursively** by rescaling old computations and summing up each new contribution as follows, in the exat same manner as in the formula for lazy attention [above](#lazy-attention). If we denote the following blocked variables as follows:
 
+updatable rowmaximum:
+
+$$\mathbf{m}_i^{\text{upd}}=\operatorname{\mathbf{max}}(\mathbf{m}_i, \mathbf{m}_{ij})\in \mathbb{R}^B$$
+
+rescaling and scaling factors:
+
+$$\mathbf{r}_i= \operatorname{\mathbf{exp}}(\mathbf{m}_i-\mathbf{m}_i^{\text{upd}});\ \mathbf{r}_{ij}= \operatorname{\mathbf{exp}}(\mathbf{m}_{ij}-\mathbf{m}_i^{\text{upd}})$$
+
+running sum of exponents:
+$$ \mathbf{l}_{ij} =\mathbf{r}_i\ \mathbf{l}_{i, j-1} +  \mathbf{r}_{ij}\operatorname{rowsum}\operatorname{\mathbf{exp}}(\mathbf{Q}_{\#i} \mathbf{K}_{\#j}^\mathbf{T} - \mathbf{m}_{ij})\in \mathbb{R}^B$$
+
+Then the recurrent formula for updating $\mathbf{O}_{ij} \larr \mathbf{O}_{i,j-1}$ looks as 
+
+$$\mathbf{O}_{ij} = \underbrace{\underbrace{\operatorname{diag}^{-1}(\mathbf{l}_{ij}) }_{\text{division by sum of exps}} [\operatorname{diag}(\mathbf{l}_{i,j-1})\mathbf{r}_{i} \mathbf{O}_{i,j-1} + \underbrace{\mathbf{r}_{ij} \mathbf{P}_{ij} \mathbf{V}_{\#j}}_{\text{new contribution}} ]}_{\text{on-chip calculations with only SRAM used}} \tag{7}$$
+
+Finally, tracked statistics $\mathbf{l}_i$ and $\mathbf{m}_i$ are written to HBM, along with the output block $\mathbf{O}_{i, \text{ last }j}$.
+
+The described steps are performed for the next (i+1)-th block of $Q$ matrix.
+
+At the end of this algorithm, i.e. once all the Q- and KV-blocks were traversed, the output is exact attention $Attn(t)\equiv [\mathbf{O}^T_1,...]^T$ as in the formula given by [**Eq. (0)**](#attention).
+
+#### Complexity and Speedups
+
+While the algorithm still keeps quadratic computation complexity wrt. length of a sequence, or, in the decoding context, $\mathcal{O}((t\cdot t_0+t^2)d)$, Flash Attention significantly speeds up computations and reduces HBM access.
+
+
+### Different Flash Attention Kernel Versions
+All the following versions of Flash Attention kernel (2,3,4) adopt the kernel for different generations of GPU by exploiting new arithmetic and parallelism capabilities of each generation. More details on it can be found [here](https://astralord.github.io/posts/transformer-inference-optimization-toolset/#flashattention--parallelism). 
+
+Most important from the algorithmic point of view was the second version - it swapped the outer and internal loops in the forward pass (and backward pass as well), so that the query blocks are traversed outside, and K/V blocks are traversed inside, as described in the algorithm above. Doing so allowed these optimisations:
+- **Independence across query blocks** which allows to parallelize across **batch**, **heads**, and **decoded chunks** (in _speculative decoding_) or, _out of the scope of decoding context, sequence lenght_. This is especially important in the context of [**GQA**](#gqa): multiple query blocks (e.g. of size 1 in ordinary decoding) belongig to the query-heads within one GQA-group can be stacked together to reuse the same K/V tile loaded into SRAM/registers.
+- **Fewer intermediate HBM rewrites/delayed rescaling** by keeping Q's block statistics local, i.e. avoiding repeated writing to HBM and reducing non-matmul operations.
 ## RoPE
 # Sparse Attention
 ## Quest
@@ -138,4 +175,3 @@ The algorithm is precisely described and illustrated [in this blog](https://astr
 Speculative decoding, ...
 
 # References & Further reading
-
