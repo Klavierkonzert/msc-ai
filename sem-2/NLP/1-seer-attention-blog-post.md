@@ -1,5 +1,7 @@
 # Seer Attention: Trainable Sparse Attention
 
+**Keywords**: _Long cotext, LLM inference, Decoding, Masked Self-Attention, KV Cache, QGA, PagedAttention, FlashAttention, RoPE, Sparse Attention, Quest, SeerAttention-R._
+
 
 # Introduction - Exact Attention
 
@@ -68,17 +70,27 @@ $$\alpha = \frac{d^2H+Hd}{H/g} \approx g$$
 
 <!-- center caption + mb elaborate a bit -->
 <img src="https://arxiv.org/html/2305.13245v3/images/gmq_architecture.png">
-<p align="center">Grouped query attention scheme illustrated for $g=2$ and $H=8$.</p>
+<p align="center">Grouped query attention scheme illustrated for $g=2$ and $H=8$. Illustration from the original paper.</p>
 
 
 
-### Paged Attention
+### PagedAttention
 
+The default way of allocating KV Cache is using a contiguous bulk of HBM memory. However, there are two problems that arise:
+1) Multiple sequences generated at once (in **parallel decoding** or **beam search**) usually have different length in the same batch, that can share some of the KV cache (e.g. context). In such the case sharing memory is at least inpractical, if not infeasible, if it's stored in separate contiguous spaces.
+2) KV cache grows and shrinks dynamically as a model generates new tokens, the sequence length $t$ is not known apriory, which becomes a problem on large scale (e.g. 1M tokens).
 
+**PagedAttention**, introduced in [Kwon et al., 2023](https://arxiv.org/abs/2309.06180) along with the implementing engine _vLLM_, translates the idea of paging virtual memory in operating systems onto KV cache by splitting it into _logical blocks_ ("pages"), each of which can contain the attention keys and values of a fixed number of tokens. These blocks are stored in a small page table which maps to the _physical blocks_ ("frames") onto which HBM is split into (e.g. 16 tokens each). The allocation is performed by a _block engine_ in non-contiguous manner.
 
+New tokens grow the page table by appending another block. A finished sequence returns all of its blocks to a free list. The attention kernel takes the page as an extra niput and gathers corresponding K/V blocks.
 
-## Flash Attention
-**Flash Attention (FA)** is an attention implementation kernel, introduced in [Dao et al. (2022)](https://arxiv.org/abs/2205.14135), provides further optimization by making attention algorithm IO-aware by accounting read-write overhead between different GPU memory layers (SRAM, HBM).
+> "KV cache is managed as in OS’s virtual memory: one can think of blocks as pages, tokens as bytes, and requests as processes. This design alleviates internal fragmentation by using relatively small blocks and allocating them on demand. Moreover, it eliminates external fragmentation as all blocks have the same size. Finally, it enables memory sharing at the granularity of a block, across the different sequences associated with the same request or even across the different requests."
+> _Kwon et al., 2023_
+
+A great interactive visualisation and code of paged KV cache is available [here](https://kvcache.cobanov.dev/#paged).
+
+## FlashAttention
+**FlashAttention (FA)** is an attention implementation kernel, introduced in [Dao et al. (2022)](https://arxiv.org/abs/2205.14135), provides further optimization by making attention algorithm IO-aware by accounting read-write overhead between different GPU memory layers (SRAM, HBM).
 
 The core idea - to [**tile the matrices**](#blocked-computation), keep intermediate values in fast on-chip memory (SRAM, registers) and compute attention block by block, while [**accumulating softmax**](#online-softmax) statistics gradually. This moves overhead from attention computations to KV cache access. 
 
@@ -162,7 +174,7 @@ Finally, tracked statistics $\mathbf{l}_i$ and $\mathbf{m}_i$ are written to HBM
 
 The described steps are performed for the next (i+1)-th block of $Q$ matrix.
 
-At the end of this algorithm, i.e. once all the Q- and KV-blocks were traversed, the output is exact attention $Attn(t)\equiv [\mathbf{O}^T_1,...]^T$ as in the formula given by [**Eq. (0)**](#attention).
+At the end of this algorithm, i.e. once all the Q- and KV-blocks were traversed, the output is exact attention $Attn(t)\equiv [\mathbf{O}^T_1,...]^T \equiv [\mathbf{a}^T_1,...,\mathbf{a}^T_t ]^T$ as in the formula given by [**Eq. (0)**](#attention).
 
 #### Complexity and Speedups
 
@@ -172,13 +184,125 @@ While the algorithm still keeps quadratic computation complexity wrt. length of 
 ### Different Flash Attention Kernel Versions
 All the following versions of Flash Attention kernel (2,3,4) adopt the kernel for different generations of GPU by exploiting new arithmetic and parallelism capabilities of each generation. More details on it can be found [here](https://astralord.github.io/posts/transformer-inference-optimization-toolset/#flashattention--parallelism). 
 
+#### Tile traversal
 Most important from the algorithmic point of view was the second version - it swapped the outer and internal loops in the forward pass (and backward pass as well), so that the query blocks are traversed outside, and K/V blocks are traversed inside, as described in the algorithm above. Doing so allowed these optimisations:
-- **Independence across query blocks** which allows to parallelize across **batch**, **heads**, and **decoded chunks** (in _speculative decoding_) or, _out of the scope of decoding context, sequence lenght_. This is especially important in the context of [**GQA**](#gqa): multiple query blocks (e.g. of size 1 in ordinary decoding) belongig to the query-heads within one GQA-group can be stacked together to reuse the same K/V tile loaded into SRAM/registers.
+- **Independence across query blocks** which allows to parallelize across **batch**, **heads**, and **decoded chunks** (in _speculative decoding_) or, _out of the scope of decoding context, sequence lenght_. This is especially important in the context of the two [structural optimisations](#optimization-of-kv-cache-structure) described above:
+  - [**GQA**](#gqa): multiple <u>query blocks</u> (e.g. of size 1 in ordinary decoding) belongig to the query-heads within one GQA-group can be stacked together to reuse the same K/V tile loaded into SRAM/registers.
+  - [**PagedAttention**](#pagedattention): <u>KV cache blocks</u>' size can be set to be equal to the PagedAttention's physical page size or its multiple (e.g. 16 or 16 tokens), alowing internal loop to load physical HBM page's content (these blocks) directly into on-chip SRAM by simply looking up from a page table.
 - **Fewer intermediate HBM rewrites/delayed rescaling** by keeping Q's block statistics local, i.e. avoiding repeated writing to HBM and reducing non-matmul operations.
 
 ### Long Context 
 Problems once context >128k...
-## RoPE
+
+## Long Context and Positional Embeddings
+
+Problem with the standard PE...
+
+Traditional **positional encoddings (PE)**, firstly introduced in ["Attention is All You Need" (Vaswani et al., 2018)](...), **add** positional information directly to the tokens' embeddings right before $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V$ projection matrices map the embeddings $\{\mathbf{e}_t\}$ into query, key and value representations:
+
+$$\mathbf{e}_t \rarr \mathbf{e}_t + \mathbf{p}_t \in \mathbb{R}^{1\times d}$$
+
+where row-vector of positional embeddings is
+$$\mathbf{p}_t=\begin{bmatrix}\sin \omega_1 t,\ \cos \omega_1t,\ \dots,\ \sin \omega_{d/2}t,\ \cos w_{d/2}t\end{bmatrix} \in \mathbb{R}^{1 \times d}$$
+
+and $\omega_k=\frac{1}{10000^{2k/d}}$ - positional frequency. $\ \omega_0$ is called _base frequency_.
+
+Even though this formulation allows for incorporating the information about <u>relative distances between tokens in the sequence</u>:
+
+
+<head>
+  <meta charset="UTF-8">
+  <title>KaTeX Example</title>
+
+  <!-- 1. KaTeX CSS -->
+  <link rel="stylesheet" href="https://jsdelivr.net" crossorigin="anonymous">
+
+  <!-- 2. KaTeX JS -->
+  <script defer src="https://jsdelivr.net" crossorigin="anonymous"></script>
+
+  <!-- 3. Auto-render extension -->
+  <script defer src="https://jsdelivr.net" crossorigin="anonymous"
+    onload="renderMathInElement(document.body, {
+      delimiters: [
+        {left: '$$', right: '$$', display: true},
+        {left: '$', right: '$', display: false},
+        {left: '\\(', right: '\\)', display: false},
+        {left: '\\[', right: '\\]', display: true}
+      ]
+    });">
+  </script>
+</head>
+<details>
+  <summary>
+    Proof
+    <span class="icon"></span>
+  </summary>
+<body>
+
+
+> The definition of PE has two nice **invariance** properties we are interested into:
+> 1) The relative distance between tokens $\tau_t$ and $\tau_{t-s}$ is the same as between $\tau_{t-h}$ and $\tau_{t-q-h}$: $$\lVert \mathbf{p}_t - \mathbf{p}_{t+q}\rVert \equiv \lVert \mathbf{p}_{t-h} - \mathbf{p}_{t-s-h}\rVert$$
+> 2) Their dot product is invariant: $$\langle \mathbf{p}_t, \mathbf{p}_{t-s}\rangle \equiv \langle \mathbf{p}_{t-h},\mathbf{p}_{t-s-h}\rangle$$
+> 
+> Let's focus on the first one.
+>
+> Firstly it's necessary to establish that "-h" offset acts as an individual rotation of each pair of coordinates $\forall k=\overline{1,d/2}$. Taking into account row-like nature of the vectors, one obtains:
+> $$\begin{bmatrix}\sin\omega_k (t-h)\\ \cos \omega_k(t-h) \end{bmatrix}^T        \equiv \begin{bmatrix}\sin\omega_k t\cos\omega_k h - \sin\omega_k h\cos\omega_k t\\ \cos\omega_k t\cos\omega_k h + \sin\omega_k h\sin\omega_k t\end{bmatrix}^T       \equiv \Bigg[\underbrace{\begin{bmatrix}\cos\omega_k h&&-\sin\omega_k h\\\sin \omega_k h &&\cos \omega_k h \end{bmatrix}}_{\mathbf{R}_{k,h} \text{ - rotation on angle} +\omega_kh\text{ operator}} \begin{bmatrix}\sin\omega_k t\\ \cos \omega_k t\end{bmatrix}\Bigg]^T
+$$
+>> _Following the tradition outlined before, $\tau_t$ is the last generated token at the moment $t$, thus offset is negative. However, this is only conventional._
+>
+> Since each such operator is a rotation matrix, it's **orthogonal**, that is it's preserves norms and angles, hence
+>
+> $$\displaystyle\left\lVert \mathbf{R}_{k,h}\left( \begin{bmatrix}\sin\omega_k t\\ \cos \omega_k t\end{bmatrix} - \begin{bmatrix}\sin\omega_k (t-s)\\ \cos \omega_k (t-s)\end{bmatrix}\right) \right\rVert        \equiv \displaystyle\left\lVert \begin{bmatrix}\sin\omega_k t\\ \cos \omega_k t\end{bmatrix} - \begin{bmatrix}\sin\omega_k (t-s)\\ \cos \omega_k (t-s)\end{bmatrix} \right\rVert \tag{*}$$
+> The whole action of these rotation submatrices can be represented by diagonal composition 
+> $$\mathbf{R}_h = \operatorname{diag}[\mathbf R_{1,h}, \dots, \mathbf R_{d/2, h}] \in \mathbb R^{d\times d}$$ - this matrix is also orthogonal and rotates each $k$-th pair of coordinates of $\mathbf p$ vector. Hence it preserves norms and angles:
+> $$\lVert \mathbf{p}_{t-h} - \mathbf{p}_{t-s-h}\rVert \equiv \lVert \mathbf R_h(\mathbf{p}_t - \mathbf{p}_{t-s})\rVert \equiv \lVert \mathbf{p}_{t} - \mathbf{p}_{t-s}\rVert$$
+> <!--  Alternative last step:: Finally, since both distances $\lVert \mathbf{p}_ - \mathbf{p}_{t-s}\rVert$ and $\lVert \mathbf{p}_{t-h} - \mathbf{p}_{t-s-h}\rVert$ can be decomposed into sum of pair distance terms (*) (right and left respectively) over $k=1,...,d/2$, the original distances are equal as the sums of equal components. -->
+> **QED**.
+> 
+> The second statement can be proved in the same manner.
+> 
+
+</body>
+</details>
+<p>
+
+
+, this information is later diluted by **arbitrarily learnt** projection matrices  $\mathbf{W}_Q, \mathbf{W}_K$
+
+</head>
+<details>
+  <summary>
+    Formally
+    <span class="icon"></span>
+  </summary>
+<body>
+
+<!-- Let's tokens rowwise as $\mathbf{E}\in \mathbb R^{N\times d}$, and their corresponding positional encoding vectors as $\mathbf{P}\in \mathbb{R}^{N\times d}$. -->
+<!-- $$(\mathbf{E}+\mathbf{P})\mathbf{W}_Q \mathbf{W}_K^T(\mathbf{E}+\mathbf{P})^T
+=\mathbf{W}_Q(\mathbf{E}\mathbf{E}^T + \mathbf{E}\mathbf{P}^T + \mathbf{P}\mathbf{E}^T + \mathbf{p}_t\mathbf{p}_{t-s}^T)\mathbf{W}_K^T$$ -->
+
+>If we consider pair of tokens such that $\tau_t$, which queries token $\tau_{t-s}$ as a key, inside the softmax operation one has: 
+>
+>$$\overbrace{(\mathbf{e}_t+\mathbf{p}_t)\mathbf{W}_Q}^{\mathbf{q}_t} \cdot(\overbrace{(\mathbf{e}_{t-s}+\mathbf{p}_{t-s})\mathbf{W}_K }^{\mathbf k_{t-s}})^T = (\mathbf{e}_t+\mathbf{p}_t)\mathbf{W}_Q \mathbf{W}_K^T(\mathbf{e}_{t-s}+\mathbf{p}_{t-s})^T$$
+>
+>Since projection matrices $\mathbf{W}_Q, \mathbf{W}_K$ are arbitrary, their product $\mathbf{W}_Q \mathbf{W}_K^T$ is generally not an orthogonal matrix, and thus does not preserve relative distances and dot products, that is
+>$$\lVert \mathbf{p}_{t-h}\mathbf{W}_Q - \mathbf{W}_K^T\mathbf{p}_{t-s-h}\rVert \equiv \lVert \mathbf R_h\mathbf{p}_t\mathbf{W}_Q - \mathbf{W}_K^T\mathbf R_h\mathbf{p}_{t-s})\rVert \ne \lVert \mathbf{p}_{t}\mathbf{W}_Q - \mathbf{W}_K^T\mathbf{p}_{t-s}\rVert$$
+>
+>and
+>
+>$$\mathbf{p}_{t-h}\mathbf{W}_Q \mathbf{W}_K^T\mathbf{p}_{t-s-h} \equiv \mathbf R_h\mathbf{p}_t\mathbf{W}_Q \mathbf{W}_K^T\mathbf R_h\mathbf{p}_{t-s} \ne \mathbf{p}_{t}\mathbf{W}_Q \mathbf{W}_K^T\mathbf{p}_{t-s}$$
+
+</body>
+</details>
+
+
+### RoPE
+
+**<u>Rotary</u> Positional Embeddings (RoPE)**, introduced in [_"RoFormer: Enhanced Transformer..."_ (Jianlin et al., 2021)](https://arxiv.org/abs/2104.09864), and now being standard positional embedding, solves the above mentioned problem by applying rotation operator <u>after</u> projection matrices by <u>multiylying</u> the resulting vectors instead of adding the positional information.
+
+
+
 
 
 # Sparse Attention
@@ -191,6 +315,10 @@ Problems once context >128k...
 Speculative decoding, ...
 
 # References & Further reading
-0. [**KV Cache & Flash Attention**](https://kvcache.cobanov.dev/?hl=en-GB), a blog of Mert Kabanov. This is a <u>high-level overview</u> of LLM inference optimisation techniques with nice visualisations.
-1. [**Transformer Inference Optimization Toolset**](https://astralord.github.io/posts/transformer-inference-optimization-toolset/?hl=en-GB), _AstraBlog_. This is <u>in-depth review</u> of **arithmetic intensity** of attention computations, **Flash-Attention** and other attention techniques and their arithmetic memory-access/FLOPS tradeoffs.
+References to the papers which ideas were represented during the course of this blog-post were given in the sections were they were introduced.
+
+The following blog-posts provide a systematic introduction to the context of this blog-post, and hence a reader is encouraged to read them through to grasp a deeper understanding of the topic:
+
+0. [**KV Cache & Flash Attention**](https://kvcache.cobanov.dev/), a blog of Rert Kabanov. This is a <u>high-level overview</u> of LLR inference optimisation techniques with nice visualisations.
+1. [**Transformer Inference Optimization Toolset**](https://astralord.github.io/posts/transformer-inference-optimization-toolset/), _AstraBlog_. This is <u>in-depth review</u> of **arithmetic intensity** of attention computations, **Flash-Attention** and other attention techniques and their arithmetic memory-access/FLOPS tradeoffs.
 2. 
