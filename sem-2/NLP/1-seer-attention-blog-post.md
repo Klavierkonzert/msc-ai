@@ -82,9 +82,9 @@ Modern GPU hardware has computational capacity orders of magnitude higher than t
 
 $$\alpha=\frac{\text{\#FLOPS}}{\text{\#bytes}} \tag{3}$$
 
-Applied to **[Eq. 2](#eq-2)** (computing the attention for a single query vector against a sequence), this yields 
+Applied to **[Eq. 2](#eq-2)** (computing the attention for a single query vector against a sequence), and then summed up for tokens $1,...,t$, this yields 
 
-$$\alpha\propto\frac{\overbrace{td}^{\text{attn.}} + \overbrace{d^2}^{\text{proj. } \mathbf W^{Q,K,V}\text{/head * H heads}}}{\underbrace{td}_{\text{cache}}+\underbrace{tH}_{\text{attn. scores} \times \text{H heads}}+\underbrace{d^2}_{\text{proj. weights } \mathbf W^{Q,K,V}}} <1$$
+$$\alpha\propto\frac{\overbrace{(t_0t+t^2/2)d}^{\text{attn.}} \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \  \ \ \ \ \ \ + \ \ \ \ \ \ \ \ \ \overbrace{td^2}^{\text{proj. } \mathbf W^{Q,K,V}\text{/head * H heads}}}{\underbrace{(t_0t+t^2/2)d}_{\text{KV cache}}\ \ \ \ \ +\underbrace{(t_0t+t^2/2)H}_{\text{attn. scores} \times \text{H heads}}+\underbrace{td^2}_{\text{proj. weights } \mathbf W^{Q,K,V}}} \equiv \frac{(t_0+t/2)d\ \ \ \ +\ \ d^2}{(t_0+t/2)(d+H)+d^2}<1$$
 
 During the course of current discussion this is a target function that has to be **maximised**.
 
@@ -97,8 +97,8 @@ Since modern GPUs highly specialise in matrix-computations (by employing tensor 
   </summary>     
 
   attacking the terms in the expression above from different sides, as described in related chapters:
-  - **Operator fusion** ([FlashAttention](#flashattention)) [FlashAttention](#flashattention) eliminate $tH$ by cutting off intermediate HBM traffic
-  - [GQA](#gqa) raises this up to $g$, which can be even increased by batching or speculative decoding (as discussed [later](#tile-traversal))
+  - **Operator fusion** ([FlashAttention](#flashattention)) eliminates $(...)H$ by cutting off intermediate HBM traffic
+  - [GQA](#gqa) raises $\alpha$ up to $g$, which can be even increased by batching or speculative decoding (as discussed [later](#tile-traversal))
   - [Sparse Attention](#sparse-attention) targets $td$ by selecting important KV cache chunks to load, while offloading the rest somewhere.
 
 </details>
@@ -119,7 +119,7 @@ Given $H$ query heads, the number of key-value heads is defined as $G=H/g$, wher
 
 <!-- check this expression and elaborate derivation & importance for scaling models -->
 
-$$\alpha\propto\frac{td +\overbrace{d^2 + (H/g) (dd/H)}^{\text{\ \ proj. : } \mathbf W^Q \ \ \ +\ \ \ \ \ \ \ \ \ \ \ \ \mathbf W^{K,V}}}{\underbrace{td/g}_{\text{reduced cache}}+{tH}+\underbrace{d^2 + d^2/g}_{\text{weights: } \mathbf W^Q \ +\ \mathbf W^{K,V}}} \approx g\ \ \ |\ \ \  t\gg \max(d,g,H)$$ 
+$$\alpha\propto\frac{(t_0t+t^2/2)d \ \ +\overbrace{d^2 + (H/g) (dd/H)}^{\text{\ \ proj. : } \mathbf W^Q \ \ \ \ +\ \ \ \ \ \mathbf W^{K,V}\ \ \ \ \ \ \ \ \ }}{\underbrace{(t_0t+t^2/2)d/g}_{\text{reduced cache}}+{tH}+\underbrace{d^2 + d^2/g}_{\text{weights: } \mathbf W^Q \ +\ \mathbf W^{K,V}}} \equiv \frac{(t_0+t/2)d\ \ \ +\ \ \ d^2(1+g^{-1})}{(t_0+t/2)(dg^{-1} + H) + d^2(1+g^{-1})}\approx g\ \ \ |\ \ \  t\gg \max(t_0,d,g,H)$$ 
 
 <!--set 50 or 70% size -->
 <img src="https://arxiv.org/html/2305.13245v3/images/gmq_architecture.png">
@@ -140,7 +140,7 @@ The default way of allocating KV Cache is using a contiguous bulk of HBM memory.
 New tokens grow the page table by appending another block. A finished sequence returns all of its blocks to a free list. The attention kernel takes the page as an extra niput and gathers corresponding K/V blocks.
 
 > "KV cache is managed as in OS’s virtual memory: one can think of blocks as pages, tokens as bytes, and requests as processes. This design alleviates internal fragmentation by using relatively small blocks and allocating them on demand. Moreover, it eliminates external fragmentation as all blocks have the same size. Finally, it enables memory sharing at the granularity of a block, across the different sequences associated with the same request or even across the different requests."
-> _Kwon et al., 2023_
+> _**Kwon et al., 2023**_
 
 A great interactive visualisation and code of paged KV cache is available [here](https://kvcache.cobanov.dev/#paged).
 
@@ -214,7 +214,7 @@ In modern **attention kernels**, e.g. in **Flash attention** family, the operati
 ### 3. Blocked Computation
 Each output row of attention only needs a corresponding row of $Q$ matrix and all $K, V$  (see [**Eq. (2)**](#last-row-attention)), thus one could split these matrices into blocks and iterate over blocks: load one $Q$ block and one $K/V$ block into SRAM, compute intermediate scores, accumulate the output partially and repeat.
 
-<u>The algorithm</u> is precisely described and illustrated [in this blog](https://astralord.github.io/posts/transformer-inference-optimization-toolset/#flashattention). The purpose of this subsection expanded below is to make described relationships more explicit by building parallels with the much simpler algorithm for lazy attention [above](#lazy-attention). _The algorithm presented below represents the second version of Flash Attention._
+<u>The algorithm</u> is precisely described and illustrated [in this blog](https://astralord.github.io/posts/transformer-inference-optimization-toolset/#flashattention). The purpose of this subsection expanded below is to make described relationships more explicit by building parallels with the much simpler algorithm for lazy attention [above](#lazy-attention). _The algorithm presented below represents the second version of Flash Attention (FA-2)._
 
 <details>
   <summary>
@@ -224,8 +224,8 @@ Each output row of attention only needs a corresponding row of $Q$ matrix and al
 
 Firstly, matrices are blocked as follows:
 
-0) During **prefilling** phase, $\mathbf{Q}$ is split into $\lceil t_0/B_Q\rceil$ blocks and $\mathbf{K}, \mathbf{V}$ are split into $\lceil t_0/B_{KV}\rceil$ along sequence dimension (rowwise) to fit to SRAM. 
-1) In **decoding** phase $Q$ may be split into blocks of size $1$, of size equal to the number of generated tokens (**chunked decoding** or **speculative decoding**) or number of stacked tokens $g$ of Q-group in case of [**GQA**](#gqa).
+0) During **prefilling** phase, $\mathbf{Q}$ is split into $T_Q=\lceil t_0/B_Q\rceil$ blocks and $T_{KV}=\mathbf{K}, \mathbf{V}$ are split into $\lceil t_0/B_{KV}\rceil$ along sequence dimension (rowwise) to fit to SRAM. 
+1) In **decoding** phase $Q$ may be split into blocks of size $1$, of size equal to the number of generated tokens (**chunked decoding** or **speculative decoding**) or number of stacked tokens $g$ of Q-group in case of [**GQA**](#gqa). At the same time refilled KV cache is tiled on the go.
     > To follow the tradition of the previous denotations, in such cases index variable $i$ can be substituted with the "last" index $t$. However, for the sake of generality, $i$ is used here.
 
 Then inside two nested loops - over blocks of $Q$ and $K,V$, the attention, calculated for the blocks $\mathbf{Q}_{\# i}:=[\mathbf{q}^T_{iB_Q},\dots,\mathbf{q}^T_{(i+1)B_Q-1}]^T$ and $\mathbf{K}_{\#j},\mathbf{V}_{\#j}$ (defined analagously) at each step $i,j$ with indexing over blocks (indicated using hash) and dropped normalisation term, looks like this:
@@ -266,11 +266,6 @@ At the end of this algorithm, i.e. once all the Q- and KV-blocks were traversed,
 
 </details>
 
-#### Complexity and Speedups
-
-While the algorithm still keeps quadratic computation complexity wrt. length of a sequence, or, in the decoding context, $\mathcal{O}((t\cdot t_0+t^2)d)$, Flash Attention significantly speeds up computations and reduces HBM access.
-
-
 ### Different Flash Attention Kernel Versions
 All the following versions of Flash Attention kernel (2,3,4) adopt the kernel for different generations of GPU by exploiting new arithmetic and parallelism capabilities of each generation. More details on it can be found [here](https://astralord.github.io/posts/transformer-inference-optimization-toolset/#flashattention--parallelism). 
 
@@ -279,20 +274,51 @@ Most important from the algorithmic point of view was the second version - it sw
 - **Independence across query blocks** which allows to parallelize across **batch**, **heads**, and **decoded chunks** (in _speculative decoding_) or, _out of the scope of decoding context, sequence lenght_. This is especially important in the context of the two [structural optimisations](#optimization-of-kv-cache-structure) described above:
   - [**GQA**](#gqa): multiple <u>query blocks</u> (e.g. of size 1 in ordinary decoding) belongig to the query-heads within one GQA-group can be stacked together to reuse the same K/V tile loaded into SRAM/registers.
   - [**PagedAttention**](#pagedattention): <u>KV cache blocks</u>' size can be set to be equal to the PagedAttention's physical page size or its multiple (e.g. 16 or 16 tokens), alowing internal loop to load physical HBM page's content (these blocks) directly into on-chip SRAM by simply looking up from a page table.
-- **Fewer intermediate HBM rewrites/delayed rescaling** by keeping Q's block statistics local, i.e. avoiding repeated writing to HBM and reducing non-matmul operations.
+- **Fewer intermediate HBM rewrites/delayed rescaling** by keeping Q's block statistics local, i.e. avoiding repeated writing to HBM, and reducing non-matmul operations.
 
+#### Complexity and Speedups
 
-### Long Context 
-Problems once context >128k...
+While the algorithm still keeps quadratic computation complexity _wrt. length of a sequence_ $\mathcal{O}(t(t_0+t)d)$, Flash Attention significantly speeds up computations and reduces HBM access.
+
+Combined with [GQA](#gqa) ($g>1$), batched inference and speculative decoding ($B_Q>1$), and $t_0+t\approx :T_{KV} B_{KV}=:L_{KV}$ the algorithm yields the following arithmetic intensity
+
+$$\alpha\ \ \propto\ \ \frac{\overbrace{ B_Q\ \  b \ T_Q \ L_{KV}\ d}^{\text{FA-2 attn.}} \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ + \ \overbrace{b\ T_Q B_Q d^2 (1+g^{-1})}^{\text{\ \ projections}}}{\underbrace{\underbrace{g^{-1}\ b\ T_Q \ L_{KV}\ d}_{\text{KV Cache blocks}}\ \ + \underbrace{b\ T_Q B_{Q}\ d}_{Q\rarr O\text{ blocks}}}_{\text{FA-2 attn. throughputs}}+\ \ \ \ \ \ \ \ \ \ \ \ \ \underbrace{d^2 (1+g^{-1}) }_{\text{proj.weights} }} $$
+
+For speculative decoding when all draft tokens fit in one query tile the expression simplifies ($T_Q=1,L_Q\equiv B_Q$). 
+
+_Worth noticing that projections and FA-2 are actually performed by separate CUDA kernels, and the combined formula blurs the things if (and only if) one of them goes compute-bound, while the other one goes memory-bound (e.g. with large batch size ($b=256, B_Q=1$) **projection** becomes compute-bound). However, in this post we concentrate on memory-bound problems._
+
+The intensity naturally splits into two work modes (assuming $L_{KV}\gg gB_Q$, i.e. $Q,O$ memory operations are neglegible):
+- **Short context**: $L_{KV}b\ll (g+1)d\ \ \  \Longrightarrow\ \ \ \alpha\propto b B_Q$
+- **Long context**: $L_{KV}b\gg (g+1)d\ \ \  \Longrightarrow\ \ \ \alpha\propto g B_Q$
+
+Example:
+Assume a model has $d=4096, g=8$. Then with batch size $b=1$ projections dominate attention up to $(g+1)d\approx 37$ k tokens, while with $b=16$ KV cache takes over by $2.3$ k tokens. Once the context is pushed up to 128k or 1M, the only resort for increase of arithmetic intensity is targeting $L_{KV}$ via block-sparse decoding ([Quest](#quest) or [SeerAttention-R](#seerattention-r)).
+### Long Context
+Even though FA removes the $\mathcal{O}(L^2)$ memory wall by never materialising score and attention matrices in HBM and allows large contexts (128k+) possible, it still hits 4 major problems:
+
+0. **Prefill**: attention scales quadratically _wrt. sequence length_, meaning it overtakes projection at large contexts (delaying time-to-first-token to blow up).
+1.  **Decoding capacity and memory bandwidth bottlenecks**: purely bandwidth-bound as $\alpha\propto g B_Q$.
+2.  **Decoding parallelism collapse**: autoregressive setting sets $T_Q=1$, while huge KV cache forses $b\approx 1$, while GQA reduces $g$. **FlashDecoding** patches this occupancy drop by adding a fourth parallel dimension—splitting the long KV cache across multiple thread blocks and merging their partial outputs with one **extra online-softmax (m, l) reduction kernel**.
+3. Once the generated sequence exceeds one GPU's VRAM, it has to be sharded across multiple GPUs (e.g. **RingAttention**), causing massive latency in the context of bandwidth-bound decoding.
 
 <div style="break-after: page;"></div>
 
 # Long Context
+even if you can compute exact attention at 128k–1M tokens, positional encodings break down and softmax probability mass dilutes across hundreds of thousands of tokens \rightarrow
 ## Positional Embeddings
 
 Problem with the standard PE...
 
-Traditional **positional encoddings (PE)**, firstly introduced in ["Attention is All You Need" (Vaswani et al., 2017)](https://arxiv.org/abs/1706.03762), **add** positional information directly to the tokens' embeddings right before $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V$ projection matrices map the embeddings $\{\mathbf{e}_t\}$ into query, key and value representations:
+Traditional **positional encoddings (PE)**, , **add** positional information directly to the tokens' embeddings right before projection matrices ($\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V$) map the embeddings into query, key and value representations.
+
+
+<details>
+  <summary>
+    <b>Formally</b>
+    <span class="icon"></span>
+  </summary>
+Given sequence of embeddings of a sequence of tokens $\{\mathbf{e}_t\}$, positional embeddings $\{\mathbf{p}_t\}$ are added to the embeddings **bfore** they are fed into projection:
 
 $$\mathbf{e}_t \rarr \mathbf{e}_t + \mathbf{p}_t \in \mathbb{R}^{1\times d}$$
 
@@ -301,13 +327,16 @@ $$\mathbf{p}_t=\begin{bmatrix}\ \cos \theta_1t,\ \sin \theta_1 t, \dots,\ \cos \
 
 and $\theta_k=\frac{1}{10000^{2k/d}}$ - positional frequency, where $10000$ is called _base_.
 
+</details>
+<p>
+
 Even though this formulation allows for incorporating the information about <u>relative distances between tokens in the sequence</u>:
 
 
 
 <details>
-  <summary>
-    <b>Proof</b>
+  <summary style="text-indent: 40%;">
+    <b>... Proof ...</b>
     <span class="icon"></span>
   </summary>
 
@@ -350,7 +379,7 @@ $$
 <p>
 
 
-, this information is later diluted by **arbitrarily learnt** projection matrices  $\mathbf{W}_Q, \mathbf{W}_K$ and slips out from the dot product inside softmax, skewing attention scores.
+this information is later diluted by **arbitrarily learnt** projection matrices  $\mathbf{W}_Q, \mathbf{W}_K$ and slips out from the dot product inside softmax, skewing attention scores.
 
 <details>
   <summary>
@@ -386,15 +415,15 @@ $$
 
 > "RoPE enables valuable properties, including the flexibility of sequence length, decaying inter-token dependency with increasing relative distances, and the capability of equipping the linear self-attention with relative position encoding
 > ...
-> RoPE naturally incorporates relative position information through rotation matrix ($R_{\Theta,m-n}^T$) product instead of altering terms in the expanded formulation of additive position encoding when applied with self-attention" 
-> **Su et al., 2021**
+> RoPE naturally incorporates relative position information through rotation matrix ($R_{\Theta,t-s}^T$) product instead of altering terms in the expanded formulation of additive position encoding when applied with self-attention" 
+> _**Su et al., 2021**_
 
 Applying RoPE to self-attention in softmax for tokens $\tau_t, \tau_s$ as above, one obtains:
 
 $$\mathbf q_t \mathbf k_{s}^T = (\mathbf e_t \mathbf W_Q) \underbrace{\mathbf R_{\Theta,t}^T\mathbf R_{\Theta,s}}_{\text{applied after projection}}(\mathbf e_s\mathbf W_K)^T = \mathbf e_t \mathbf W_Q \mathbf R_{\Theta,t-s}^T\mathbf W_K^T \mathbf e_s^T$$
 
 Obviously, in such formulation, relative position information, injected into attention scores, is invariant wrt. any index and depends only on the offset $o=k-s$.
-> _Note: $R_{\Theta,\cdot}$ matrix, referenced to as a **rotary matrix** in the paper, was introduced in the proof above._
+> _**Note:**_ $R_{\Theta,\cdot}$ _matrix, referenced to as a **rotary matrix** in the paper, was introduced in the proof above._
 
 
 
@@ -425,9 +454,9 @@ Introduced in ["LongRoPE: Extending LLM Context..." (Ding et al., 2024)](https:/
 This method is a model-specific, so in order to extend a model's window one must run it through the described pipeline. The described algorithm ... See the paper for more details.
 
 ### Attention Sinks
-**Attention sinks** (described in [StreamingLLM paper (Xiao et al., ICLR 2024)](https://proceedings.iclr.cc/paper_files/paper/2024/hash/5e5fd18f863cbe6d8ae392a93fd271c9-Abstract-Conference.html)) are specific initial tokens in a sequence (most notably the very first token, such as <bos>, or initial punctuation/newline tokens) that consistently receive disproportionately massive attention scores from almost all subsequent tokens across layers, even and especially when those initial tokens carry almost no semantic meaning.
+**Attention sinks** (described in [StreamingLLM paper (Xiao et al., ICLR 2024)](https://proceedings.iclr.cc/paper_files/paper/2024/hash/5e5fd18f863cbe6d8ae392a93fd271c9-Abstract-Conference.html)) are specific initial tokens in a sequence (most notably the very first token, such as `<bos>`, or initial punctuation/newline tokens) that consistently receive disproportionately massive attention scores from almost all subsequent tokens across layers, even and especially when those initial tokens carry almost no semantic meaning.
 
-When a query token $q_t$ does not need strong information from any specific past content token (i.e., the attention head wants to perform a near-no-op), it still has to put its probability mass somewhere, and the first "No-OP" token (beginning of the sequence) is the most appropriate place as it has no semantic connection to any token in the sequence (that is $\lVert \mathbf v_{sink}\rVert \approx 0$).
+When a query token $q_t$ does not need strong information from any specific past content token (i.e., the attention head wants to perform a near-no-op), it still has to put its probability mass somewhere, and the first `NOOP` token (beginning of the sequence) is the most appropriate place as it has no semantic connection to any token in the sequence (that is $\lVert \mathbf v_{sink}\rVert \approx 0$).
 
 Attention Sinks are especially important in the KV cache reduction techniques (sliding window, sparse attention), as dropping them from KV cache distorts already established softmax distributions as all subsequent tokens lose their softmax dump target and redistribute that probability mass randomly across content tokens.
 
