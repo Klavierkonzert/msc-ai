@@ -227,7 +227,7 @@ Each output row of attention only needs a corresponding row of the $Q$ matrix an
 Firstly, matrices are blocked as follows:
 
 0) During the **prefilling** phase, $\mathbf{Q}$ is split into $T_Q=\lceil t_0/B_Q\rceil$ blocks and $\mathbf{K}, \mathbf{V}$ are split into $T_{KV}=\lceil t_0/B_{KV}\rceil$ blocks along the sequence dimension (rowwise) to fit into SRAM.
-1) In the **decoding** phase $\mathbf{Q}$ may be split into blocks of size $1$, of size equal to the number of generated tokens (**chunked decoding** or **speculative decoding**), or the number of stacked tokens $g$ of a Q-group in the case of [**GQA**](#gqa). At the same time, the refilled KV cache is tiled on the go.
+1) In the **decoding** phase $\mathbf{Q}$ may be split into blocks of size $1$, of size equal to the number of generated tokens (**chunked decoding** or **speculative decoding** ($B_Q>1$)), or the number of stacked tokens $g$ of a Q-group in the case of [**GQA**](#gqa). At the same time, the refilled KV cache is tiled on the go. $T_Q$ — number of query tiles processed in parallel — is usually $1$. _In case of **large speculative trees** it is $>1$_.
     > To follow the tradition of the previous denotations, in such cases index variable $i$ can be substituted with the "last" index $t$. However, for the sake of generality, $i$ is used here.
 
 Then inside two nested loops — over blocks of $Q$ and $K,V$ — the attention, calculated for the blocks $\mathbf{Q}_{\# i}:=[\mathbf{q}^\mathbf{T}_{iB_Q},\dots,\mathbf{q}^\mathbf{T}_{(i+1)B_Q-1}]^\mathbf{T}$ and $\mathbf{K}_{\#j},\mathbf{V}_{\#j}$ (defined analogously) at each step $i,j$ with indexing over blocks (indicated using hash) and dropped normalisation term, looks like this:
@@ -297,9 +297,11 @@ Most important from the algorithmic point of view was the second version — it 
 ### Fusion with PagedAttention
 PagedAttention prefers small pages (e.g., 16 tokens) to minimize internal fragmentation and maximize prefix sharing, whereas FA2/3 kernels prefer larger KV tiles (64–256 tokens) for coalesced HBM loads.
 
-**Modern kernels gather multiple small pages per KV tile inside the inner loop**, or by setting the page/block size to match sparse attention blocks ([Quest](#quest) uses 16-token pages, while [SeerAttention-R](#seerattention-r) uses 64-token blocks).
+**Modern kernels gather multiple small pages per KV tile inside the inner loop**, or set the page/block size to match sparse attention blocks ([Quest](#quest) uses 16-token pages, while [SeerAttention-R](#seerattention-r) uses 64-token blocks).
 
 ### Complexity and Speedups
+
+<a id="FA2-intensity-analysis"></a>
 
 While the algorithm still keeps quadratic computation complexity _wrt. length of a sequence_ $\mathcal{O}(t(t_0+t)d)$, FlashAttention significantly speeds up computations and reduces HBM access.
 
@@ -334,8 +336,7 @@ Even though FA removes the $\mathcal{O}(L^2)$ memory wall by never materialising
 
 Even if hardware optimizations allow us to compute exact attention at 128k–1M tokens, long contexts introduce a second, representational bottleneck: standard positional encodings break down out-of-distribution, and softmax probability mass dilutes across hundreds of thousands of tokens. Addressing these issues requires revisiting how position is injected into attention (**RoPE** and **LongRoPE**) and understanding the structural role of **Attention Sinks**.
 
-> Why long context matters at all? LLMs are prone to generalise and forget things. If you tell a model some important fact, e.g. name of a particular document or an index of an interesting part of a data, even if mentioned many times, LLM will struggle to effectively retreive it. It's one of the benchmarks models are compared against each other in the long context — "**searching for a needle in a haystack**" (**passkey retrieval tasks** - measure model's ability to extract a simple passkey or handful of them form a larg amount of meaningless text), and models are pretty bad at this.
-<!-- > Need to add a link to the Toolset post (Astrablog)'s section describing this benchmark-->
+> **Why long-context retrieval is hard:** In principle, exact attention lets a query attend to any past token in the KV cache. In practice, models are stress-tested with **Needle-in-a-Haystack (NIAH) (passkey retrieval)** benchmarks — for example, burying *"The secret passkey is ..."* deep inside *128k* tokens of unrelated text and asking for it at the end. While modern long-context models now nail simple single-passkey lookups within their trained window, accuracy still degrades sharply extrapolating past pretraining length, reasoning over multiple scattered facts buried in the middle of dense text (e.g., **RULER**), or aggressively pruning the KV cache — making NIAH a standard test for both RoPE extensions (e.g. LongRoPE) and sparse attention. _Both [Quest](#quest) and [SeerAttention-R](#seerattention-r) use passkey / NIAH / RULER benchmarks to prove their query-aware block selection doesn't drop critical tokens._
 
 ## Positional Embeddings
 
@@ -497,97 +498,143 @@ When a query token $\mathbf{q}_t$ does not need strong information from any spec
 
 Attention Sinks are especially important in KV cache reduction techniques (sliding window, sparse attention), as dropping them from the KV cache distorts already established softmax distributions when all subsequent tokens lose their softmax dump target and redistribute that probability mass randomly across content tokens.
 
+<div style="break-after: page;"></div>
+
 # Sparse Attention
-Sparse attention...
 
-Block-sparse decoding methods - both Quest and SeerAttention-R - restrict the softmax computation to only the top-k selected pages or blocks respectively.
+Block-sparse decoding methods — both **Quest** and **SeerAttention-R** — restrict the softmax computation to only thetop-Kselected pages or blocks respectively.
 
-**Motivation**: previous works demonstrated that a small portion of critical tokens dominates attention scores (which, however, highly depends on the query, see [Quest](#quest)), that is **attention is inherently sparse**. With large context windows extended up to 1-2M ([LongRoPE](#longrope)), effective inference over long context requires KV cache optimisation.
+**Motivation:** previous works demonstrated that a small portion of critical tokens dominates attention scores (which, however, depends strongly on the current query — see [Quest](#quest)). In other words, **attention is inherently sparse**. With context windows extended up to 1-2M tokens ([LongRoPE](#longrope)), efficient long-context inference requires skipping irrelevant KV cache blocks rather than streaming the entire cache from HBM.
 
 ## Quest
-Introduced in ["Query-Aware Sparsity for Efficient Long-Context LLM Inference" (Jiaming Tang et al., 2024)](https://arxiv.org/abs/2406.10774), this is a heuristical sparse attention algorithm that **selects** relevant KV cache **pages** for a given query based on upper bound estimation of attention scores for each page in KV cache.
+Introduced in ["Query-Aware Sparsity for Efficient Long-Context LLM Inference" (Jiaming Tang et al., 2024)](https://arxiv.org/abs/2406.10774), **Quest** is a heuristic, training-free sparse attention algorithm that selects relevant KV cache **pages** for a given query based on an upper-bound estimation of attention scores for each page.
 
-> "Quest keeps track of the minimal and maximal Key values in KV cache pages and estimates the criticality of a given page using Query vectors. By only loading the Top-K critical KV cache pages for attention, Quest significantly speeds up self-attention without sacrificing accuracy, [...achieving] up to 7.03× self-attention speedup.
-> ...
-> Quest performs self-attention in two stages. In stage 1, Quest estimates the criticality of pages by performing element-wise product between the current Query vector and both Min Key and Max Key vectors in each KV cache page. Quest gets the sum of the per-channel maximal value for each page as the page criticality estimation. In stage 2, only Top-K KV cache pages are loaded to perform sparse self-attention with the current Query."
-> 
-> **Jiaming Tang et al., 2024**
+> "Quest keeps track of the minimal and maximal Key values in KV cache pages and estimates the criticality of a given page using Query vectors. By only loading the Top-K critical KV cache pages for attention, Quest significantly speeds up self-attention without sacrificing accuracy, [...achieving] up to 7.03× self-attention speedup."
+>
+> _**Jiaming Tang et al., 2024**_
 
-The algorithm consists of two phases performed during encoding (assuming $B_Q=1$):
+The algorithm consists of two stages performed during **decoding** (assuming $B_Q=1$):
 
-0. **Estimating the criticality of KV cache pages** by performing between the current query vector $q_t$ and **min-** and **max-key** vectors of each KV cache page:
-1. Actual attention operation between $q_t$ and selected **Top-k** KV cache pages. 
+1. **Criticality estimation (upper-bound page scoring):** For each KV cache page $p$, Quest maintains channel-wise minimum and maximum key vectors $\mathbf{m}_p = \min_{j \in p}\mathbf{k}_j$ and $\mathbf{M}_p = \max_{j \in p}\mathbf{k}_j$. Because coordinates of the current query vector $\mathbf{q}_t$ can be negative, multiplying element-wise by both bounds and taking the per-channel maximum guarantees an upper bound on the highest possible attention logit inside page $p$:
 
-Note: Due to the low sparsity ratio for the first two layers in decoder architecture, Quest is applied to the later layers.
+$$U_p = \sum_{c=1}^{d_{\text{head}}} \max\!\left(q_{t,c}\, m_{p,c},\; q_{t,c}\, M_{p,c}\right) \ge \max_{j \in p} \mathbf{q}_t \mathbf{k}_j^\mathbf{T}$$
+
+2. **Sparse attention:** Exact attention is computed between $\mathbf{q}_t$ and only the selected **Top-$\mathcal{K}$** KV cache pages (where $\mathcal{K}$ equals the token budget divided by page size, e.g., $4096 / 16 = 256$ pages).
+
+_Notes:_ Due to low attention sparsity in the first two decoder layers, Quest is applied only from layer index $\ge 2$. Furthermore, because [Attention Sinks](#attention-sinks) attract massive logits for every query, the initial page naturally scores near the top of $U_p$ (and implementations typically pin both the first sink page and the latest active page unconditionally).
 
 ### Arithmetic Intensity and Speedups
 
-> Instead of loading the whole KV cache, Quest only needs to load a fraction of the data, which leverages query-aware sparsity... During criticality estimation, Quest will load maximal and minimal vectors of each page. Additionally, Quest performs normal self-attention for top K pages.
->
-> 
-<!-- While the algorithm still keeps quadratic computation complexity _wrt. length of a sequence_ $\mathcal{O}(t(t_0+t)d)$, FlashAttention significantly speeds up computations and reduces HBM access. -->
+In the **long-context regime**, Quest does **not** actually increase attention's arithmetic intensity — and under **GQA**, it drops by a factor of $\mathcal{K}_U / \mathcal{K}$ because $g$ query heads sharing one physical KV head independently pick different Top-K pages, forcing the kernel to load the **union** of their pages (of size $\mathcal{K}_U \in [\mathcal{K}, \min(T_{KV}, g\mathcal{K})]$) from HBM.
 
-Fused into [PA](#pagedattention) and combined with [GQA](#gqa) ($g>1$), batched inference and speculative decoding ($B_Q>1$), and $t_0+t \approx T_{KV} B_{KV} =: L_{KV}$, where $T_{KV}$ is **number of pages** in PagedAttention, $B_{KV}$ is a **page size** (number of tokens per page), $\mathcal K$ - top-K pages selected by Quest for a given query (e.g. 2048), $d=H\cdot d_{\text{head}}$:
+Instead, **Quest speeds up memory-bound decoding by shrinking total HBM bytes read** by the factor:
 
-$$\alpha \propto \frac{\overbrace{B_Q(T_Q\ b)(\overbrace{T_{KV} \ d}^{\text{min/max}} +\overbrace{H\ T_{KV} \log{\mathcal K}}^{\text {scoring pages}} )}^{\text{criticality est.}} + \overbrace{B_Q(T_Q\ b)(B_{KV} \mathcal K) \, d}^{\text{PA + FA-2 attn.}}\ \  +\ B_Q(T_Q\ b) d^2 (1+g^{-1})}
-{\ \ \ \ \ \ \ \underbrace{g^{-1} (T_Q\ b)\ T_{KV}\ d}_{\text{minmax  * each page}} \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ + \underbrace{\underbrace{g^{-1} (T_Q\ b)(B_{KV} \mathcal K_U)  \, d}_{\text{Top-K cache blocks}} + B_Q(T_Q\ b)\ d}_{\text{attn. throughput}} + d^2 (1+g^{-1})}=
-\newline 
-=
+$$\frac{T_{KV} + B_{KV}\mathcal{K}_U}{L_{KV}} = \frac{1}{B_{KV}} + \frac{\mathcal{K}_U}{T_{KV}}$$
+
+*(and total attention FLOPs by $\frac{1}{B_{KV}} + \frac{\mathcal{K}}{T_{KV}}$)*, which also pushes the weight-bound vs. KV-cache-bound crossover far further out into the long-context regime than dense [FlashAttention-2](#fa2-intensity-analysis).
+
+<details>
+  <summary>
+    <b>Derivation</b>
+    <span class="icon"></span>
+  </summary>
+
+Fused into [PA](#pagedattention) and combined with [GQA](#gqa) ($g>1$), batched inference and speculative decoding ($B_Q>1$), and $t_0+t \approx T_{KV} B_{KV} =: L_{KV}$, where $T_{KV}$ is the **number of pages** in PagedAttention, $B_{KV}$ is the **page size** (tokens per page), $\mathcal{K}$ is the number of Top-K pages selected per query head (e.g., $256$), and $d = H \cdot d_{\text{head}}$:
+
+$$\alpha \propto \frac{\overbrace{B_Q(T_Q\ b)(\overbrace{T_{KV} \ d}^{\text{min/max}} +\overbrace{H\ T_{KV} \log{\mathcal K}}^{\text {top-K page sel.}} )}^{\text{criticality est.}} + \overbrace{B_Q(T_Q\ b)(B_{KV} \mathcal K) \, d}^{\text{PA + FA-2 attn.}}\ \  +\ B_Q(T_Q\ b) d^2 (1+g^{-1})}
+{\ \ \ \ \ \ \ \underbrace{g^{-1} (T_Q\ b)\ T_{KV}\ d}_{\text{minmax  * each page}} \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ + \underbrace{\underbrace{g^{-1} (T_Q\ b)(B_{KV} \mathcal K_U)  \, d}_{\text{Top-K cache blocks}} + B_Q(T_Q\ b)\ d}_{\text{attn. throughput}} + d^2 (1+g^{-1})} 
 $$
+Given $\log \mathcal K \ll d_{\text{head}}$, top-K selection term is absorbed by min/max computation term. Further simplification yields:
 
-Worth noticing, that under [GQA](#gqa), $g$ query heads share one physical KV head in HBM, yet Quest lets each query head pick a different set of Top-K pages, **forcing the kernel to load the union of their pa ges from HBM**. [SeerAttention-R](#seerattention-r) fixes this by pooling query heads per GQA group inside AttnGate so all query heads in a group share one unified page mask ...
+$$\alpha \propto B_Q(T_Q b)\, g \cdot \frac{T_{KV} + B_{KV}\mathcal{K} + d(1+g^{-1})}{(T_Q b)(T_{KV} + B_{KV}\mathcal{K}_U + \underbrace{B_Q g}_{\text{negl. } Q\rightarrow O}) + d(1+g)}$$
 
-In the long-context regime, Quest does not actually increase attention's arithmetic intensity — the (T_{KV} + \mathcal{K} B_{KV}) factor appears in both the numerator and denominator, so $\alpha$ stays pinned at $\approx g B_Q$ (and even drops toward g B_Q \cdot \frac{\mathcal{K}}{\mathcal{K}_{\text{union}}} under GQA). Instead, Quest speeds up memory-bound decoding by shrinking total HBM bytes read (and FLOPs) by the factor:
+Assuming $Q \rightarrow O$ input/output is negligible ($B_Q g \ll T_{KV} + B_{KV}\mathcal{K}_U$), this splits into two regimes:
 
-$$\frac{T_{KV} + \mathcal{K} B_{KV}}{L_{KV}} = \frac{1}{B_{KV}} + \frac{\mathcal{K}}{T_{KV}}$$
+- **Short context (projection weight-bound)**: $d(1+g) \gg (T_Q b)(T_{KV} + B_{KV}\mathcal{K}_U)$:
 
-### PagedAttention (vLLM TritonAttention kernel v1) + Quest
+$$\alpha \propto B_Q\, T_Q\, b$$
+
+> *(In practice, whenever $T_{KV} \le \mathcal{K}$, Quest cannot prune any pages and is bypassed in favor of dense FA-2.)*
+
+- **Long context (KV-cache / metadata-bound)**: $d(1+g) \ll (T_Q b)(T_{KV} + B_{KV}\mathcal{K}_U)$:
+
+$$\alpha \propto B_Q g \cdot \frac{T_{KV} + B_{KV}\mathcal{K}}{T_{KV} + B_{KV}\mathcal{K}_U}$$
+
+  This further splits into two sub-regimes:
+  - **Fixed Top-K budget** — minmax metadata scans dominate: $$T_{KV}\rarr \infty\ \ \ \ \implies \alpha \propto B_Q\ g$$
+  - **Fixed sparsity ratio** — sparse KV loads dominate: $$\mathcal{K}/T_{KV} \gg 1/B_{KV} \implies \alpha \propto B_Q\ g\ \frac{\mathcal K}{\mathcal K_U}$$
+
+</details>
+<p>
+
+This highlights two fundamental limitations of Quest:
+1) under **GQA**, independent per-head page selection incurs the $\mathcal{K}_U / \mathcal{K}$ union penalty in HBM reads.
+2) its channel-wise min/max box is a **loose, training-free heuristic** — a single outlier token or channel in a page inflates $U_p$ and causes false positives. [SeerAttention-R](#seerattention-r) directly addresses both by replacing the heuristic with a learned `AttnGate` that pools query heads per GQA group into one unified block mask.
+
+
+<div style="break-after: page;"></div>
+
+### Pseudocode: PagedAttention (vLLM TritonAttention kernel v1) + Quest
+
+Because PagedAttention decouples logical positions from physical HBM frames via `block_table`, integrating Quest requires **zero copying of the KV cache**: Stage 1 simply filters `block_table` down to the top-K physical page indices before handing it to the paged attention kernel. In the `repeat_interleave(g)` step **GQA** query heads diverge into separate page selections (producing $\mathcal{K}_U > \mathcal{K}$).
+
 ```python
-#input: q <- query vector of t-th generated token,
-#https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/backends/triton_attn.py
+# input: query <- query vector of t-th generated token
+# Ref: https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/backends/triton_attn.py
 @dataclass
 class QuestSparseAttention(TritonAttentionImpl):
-  cache_meta:     torch.Tensor | None=None # dict[int, tuple[np.array, np.array]]
-  critical_pages: torch.Tensor | None=None # int -> cache page
-  topK:           int = 2048 # arbitrarily defined hyperparameter
-  
-  def upd_minmax(self,kv_cache_meta, key):
-    minmax = self.cache_meta
-    min_keys,max_keys = minmax[:,:,0,:], minmax[:,:,1,:]
+    # Per-page key bounds: shape [num_pages, num_kv_heads, 2, head_dim] (0=min, 1=max)
+    cache_meta: torch.Tensor | None = None
+    topK: int = 256  # number of KV pages kept per query (e.g., 256 pages * 16 tokens = 4096 tokens)
 
-    # recalculating `m` and `M` for each page/head/dimension given a new key
-    cache_meta[:,:,0,:] = torch.min(torch.clamp(max_keys, max=m), dim=2)
-    cache_meta[:,:,1,:] = torch.max(torch.clamp(max_keys, min=M), dim=2)
+    def update_minmax(self, page_id: int, new_key: torch.Tensor) -> None:
+        """Update channel-wise min/max keys when a new token is appended to `page_id`."""
+        # new_key: [num_kv_heads, head_dim]
+        self.cache_meta[page_id, :, 0, :] = torch.minimum(self.cache_meta[page_id, :, 0, :], new_key)
+        self.cache_meta[page_id, :, 1, :] = torch.maximum(self.cache_meta[page_id, :, 1, :], new_key)
 
-  def quest_page_selection_algorithm(self, kv_cache: torch.Tensor, q: torch.Tensor):
-    #page-head:
-    kv_cache[p,h]
-    d = kv_cache.shape[-1]//2 # number of hidden dimensions per head
-    for page, meta_page in zip(kv_cache, self.cache_meta):
-      for kv_cache_head, meta_cache_head in zip(page, meta_page):
-        k_cache_hp = kv_cache_head[:, :d]
-        m,M = meta_cache_head
-        # stage 1:
-        # upper attention score bound - channelwise sum of individual min and max key * query scores
-        # U =     sum(      max(q[i]*m[i], q[i]*M[i]) for i in range(d))
-        U = torch.sum(torch.amax([q*m, q*M], dim=0, keepdim=True))
-        criticality[page] = U
+    def select_critical_pages(self, query: torch.Tensor, block_table: torch.Tensor) -> torch.Tensor:
+        """
+        Stage 1: Estimate upper-bound logit per page and return Top-K physical page IDs.
+        query:       [num_q_heads, head_dim] (single decode token, B_Q = 1)
+        block_table: [num_logical_pages] -> physical page IDs for this sequence
+        """
+        # Gather min/max keys for this sequence's active pages: [num_pages, num_kv_heads, head_dim]
+        m = self.cache_meta[block_table, :, 0, :]
+        M = self.cache_meta[block_table, :, 1, :]
 
-        # stage 2:
-        self.critical_pages = np.sorted(criticality, key = lambda p: criticality[p])[:self.topK]
-  def forward(self, layer: torch.nn.Module,
-              query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
-              kv_cache: torch.Tensor, **kwargs):
-    # when a new token is inserted to KV cache:
-    # ...
-    # if layer's index is >=1:
-    self.quest_page_selection_algorithm(query, kv_cache)
-    # feeding Top-K page indices as sparse loading indices:
-    kv_cache = kv_cache[self.critical_pages] # shape =[num_blocks = num pages, num_kv_heads, block_size, 2 * head_size]
-    super.forward(layer, query, key, value, kv_cache, **kwargs)
+        # Under GQA, repeat KV metadata to align with query heads (g = num_q_heads // num_kv_heads)
+        g = query.shape[0] // m.shape[1]
+        m, M = m.repeat_interleave(g, dim=1), M.repeat_interleave(g, dim=1)
 
+        # Upper bound per (page, q_head): U_p = sum_c max(q_c * m_{p,c}, q_c * M_{p,c})
+        q = query.unsqueeze(0)  # [1, num_q_heads, head_dim]
+        upper_bounds = torch.maximum(q * m, q * M).sum(dim=-1)  # [num_pages, num_q_heads]
+
+        # Top-K logical page indices per query head (largest scores first)
+        k = min(self.topK, block_table.shape[0])
+        _, topk_logical = torch.topk(upper_bounds, k=k, dim=0, largest=True)
+
+        # Map back to physical HBM page IDs without copying KV cache
+        return block_table[topk_logical]  # [k, num_q_heads]
+
+    def forward(self, layer_idx: int, query: torch.Tensor, key: torch.Tensor,
+                value: torch.Tensor, kv_cache: torch.Tensor,
+                block_table: torch.Tensor, **kwargs):
+        # Always update min/max metadata for the current active page
+        self.update_minmax(block_table[-1].item(), key)
+
+        # Quest skips the first two layers (indices 0, 1) due to low attention sparsity
+        if layer_idx >= 2:
+            # Stage 2: Pass only Top-K physical page IDs to paged FlashAttention (zero KV copy)
+            block_table = self.select_critical_pages(query, block_table)
+
+        return super().forward(layer_idx, query, key, value, kv_cache,
+                               block_table=block_table, **kwargs)
 ```
 
+
+<div style="break-after: page;"></div>
 
 ## SeerAttention-R
 Trains AttnGate-s to catch the most important KV blocks corresponding to model's actual activations of KV cache.
@@ -612,4 +659,4 @@ References to the papers or other sources whose ideas were represented during th
 The following blog-posts provide a systematic introduction to the context of this blog-post and served as inspiration when I was writing this post, so a reader is encouraged to review them to grasp a deeper or broader understanding of the topic:
 
 0. [**KV Cache & Flash Attention**](https://kvcache.cobanov.dev/), a blog by Mert Cobanov. This is a <u>high-level overview</u> of LLM inference optimisation techniques with nice visualisations.
-1. [**Transformer Inference Optimization Toolset**](https://astralord.github.io/posts/transformer-inference-optimization-toolset/), _AstraBlog_/Aleksandr Samarin. This is an <u>in-depth review</u> which covers GPU architecture, **arithmetic intensity** of attention computations, **FlashAttention** and other attention techniques and their arithmetic memory-access/FLOPS tradeoffs.
+1. [**Transformer Inference Optimization Toolset**](https://astralord.github.io/posts/transformer-inference-optimization-toolset/), _AstraBlog_/Aleksandr Samarin. This is <u>in-depth review</u> which covers GPU architecture, **arithmetic intensity** of attention computations, **Flash-Attention** and other attention techniques and their arithmetic memory-access/FLOPS tradeoffs.
