@@ -20,25 +20,25 @@ This section introduces modern approaches to **Exact Attention** used in LLMs fr
 
 Given an input prompt sequence of length $t_0$, **LLM inference** in **decoders** tracks two phases:
 
-0. **Prefilling** - the phase right before generating the first output token, which constructs the KV cache out of prompt tokens, employing causal **masked self-attention**. Prompt tokens are mapped to the key, query and value projections (stacked into matrices $\mathbf{Q}_0, \mathbf{K}_0, \mathbf{V}_0 \in \mathbb{R}^{t_0 \times d}$). Since the whole sequence is already known, attention is calculated **in parallel** as the whole bulk. $\mathbf{K}_0$ and $\mathbf{V}_0$ are then kept in GPU memory (HBM) so that they don't have to be recomputed again, while query matrix $\mathbf{Q}_0$ is discarded. _In encoder-decoder architectures this step also includes *cross-attention*_. Finally, the last token is fed to the model's head to sample the first token. The next token's key and value representations are appended to $\mathbf{K}_0, \mathbf{V}_0$.
+0. **Prefilling** - the phase right before generating the first output token, which constructs the KV cache out of prompt tokens, employing causal **masked self-attention**. Prompt tokens are mapped to the key, query and value projections (stacked into matrices $\mathbf Q_0, \mathbf K_0, \mathbf V_0 \in \mathbb R^{t_0 \times d}$). Since the whole sequence is already known, attention is calculated **in parallel** as the whole bulk. $\mathbf K_0$ and $\mathbf V_0$ are then kept in GPU memory (HBM) so that they don't have to be recomputed again, while query matrix $\mathbf Q_0$ is discarded. _In encoder-decoder architectures this step also includes *cross-attention*_. Finally, the last token is fed to the model's head to sample the first token. The next token's key and value representations are appended to $\mathbf K_0, \mathbf V_0$.
 
-1. **Decoding**: a newly output token $\tau_t$ attends to keys and values $\mathbf{K}_t, \mathbf{V}_t$ of the processed sequence so far (**_prefix_**), indexed from $-t_0$ to $t$, and the next token $\tau_{t+1}$ is sampled. The autoregressive nature of this phase is exactly what makes it difficult to parallelize, in contrast to other attention layers, and one cannot simply calculate attention for the whole sequence.
+1. **Decoding**: a newly output token $\tau_t$ attends to keys and values $\mathbf K_t, \mathbf V_t$ of the processed sequence so far (**_prefix_**), indexed from $-t_0$ to $t$, and the next token $\tau_{t+1}$ is sampled. The autoregressive nature of this phase is exactly what makes it difficult to parallelize, in contrast to other attention layers, and one cannot simply calculate attention for the whole sequence.
 
 For the given sequence, composed of prompt tokens (whose $K,V$ projections are cached) and appended newly generated output tokens, attention is calculated as follows:
 
 <a id="eq-0"></a>
 
-$$\displaystyle Attn(t) = \text{softmax}\left(\mathbf{Q K^T}{\sqrt{d^{-1}}}\right)\mathbf{V} \in \mathbb{R}^{t \times d}\tag{0}$$
+$$\displaystyle Attn(t) = \text{softmax}\left(\mathbf{Q K^T}{\sqrt{d^{-1}}}\right)\mathbf V \in \mathbb R^{t \times d}\tag{0}$$
 
-_For simplification, $\sqrt{d^{-1}}$ is dropped in exponents in all the derivations below._
+_For simplification,_ $\sqrt{d^{-1}}$ _is dropped in exponents in all the derivations below._
 
-In the decoding phase these autoregressively filled matrices $\mathbf{Q}\equiv\mathbf{Q}_{t}\in \mathbb{R}^{t \times d};\ \mathbf{K}\equiv\mathbf{K}_{t},\ \mathbf{V}\equiv\mathbf{V}_{t}\in \mathbb{R}^{(t+t_0) \times d}$ are query-, key- and value-projection vectors (packed into matrices rowwise) respectively, obtained after projecting a sequence of tokens' embeddings $\{\mathbf{e}_t\}$ by 3 different projection matrices $\mathbf{W}^{Q,K,V} \in \mathbb{R}^{d \times d}$, and assembled at timestep $t$ of the decoding process, where $t_0$ is the length of the prompt sequence, and $d$ is the dimension of input tokens' embeddings.
+In the decoding phase these autoregressively filled matrices $\mathbf Q\equiv\mathbf Q_t \in \mathbb R^{t \times d};\ \mathbf K \equiv\mathbf K_t,\ \mathbf V\equiv \mathbf V_t \in \mathbb R^{(t+t_0) \times d}$ are query-, key- and value-projection vectors (packed into matrices rowwise) respectively, obtained after projecting a sequence of tokens' embeddings $\{\mathbf e_t\}$ by 3 different projection matrices $\mathbf W^{Q,K,V} \in \mathbb R^{d \times d}$, and assembled at timestep $t$ of the decoding process, where $t_0$ is the length of the prompt sequence, and $d$ is the dimension of input tokens' embeddings.
 
 In modern _long reasoning_, LLMs predominantly drop explicit cross-attention layers in favour of concatenating everything into one long prompt, whose cached attention keys and values are kept in HBM and read with significant latency as opposed to on-chip memory (SRAM). That's why accelerating GPU access to self-attention values is crucial.
 
 ### Multi-Head Attention
 
-In standard **Multi-Head Attention (MHA)**, tokens' embeddings are split across $H$ projection heads of decreased dimension ($d_{\text{head}}=d/H$), which execute attention pass-through independently in parallel and are concatenated afterward and translated into an aggregated attention using a learnable matrix ($\mathbf{W}^O\in \mathbb{R}^{d\times d}$). Since we focus mainly on decoder models, MHA query, key, and value heads all receive the same input embeddings, and hence we call it **multi-head self-attention**.
+In standard **Multi-Head Attention (MHA)**, tokens' embeddings are split across $H$ projection heads of decreased dimension ($d_{\text{head}}=d/H$), which execute attention pass-through independently in parallel and are concatenated afterward and translated into an aggregated attention using a learnable matrix ($\mathbf W^O\in \mathbb R^{d\times d}$). Since we focus mainly on decoder models, MHA query, key, and value heads all receive the same input embeddings, and hence we call it **multi-head self-attention**.
 
 What is important in the context of this blog-post is that $H$ scales as model size increases, which allows for parallel decoding across a GPU's streaming multiprocessors.
 
@@ -50,11 +50,11 @@ To avoid recomputing key and value projections for the entire prefix at every de
 
 <a id="eq-1"></a>
 
-Let $\mathbf{a}_t=\text{softmax}\left(\mathbf{q}_t \mathbf{K}_{t}^\mathbf{T}\right)\mathbf{V}_{t} \in \mathbb{R}^{1\times d}$ be the attention computed for the newly generated token $\tau_t$ at timestep $t$, and $\mathbf{q}_t,\ \mathbf{k}_t,\ \mathbf{v}_t$ be the query, key and value projections of $\tau_t$. One can clearly decompose masked self-attention as follows:
+Let $\mathbf a_t=\text{softmax}\left(\mathbf q_t \mathbf K_{t}^\mathbf T\right)\mathbf V_t \in \mathbb R^{1\times d}$ be the attention computed for the newly generated token $\tau_t$ at timestep $t$, and $\mathbf q_t,\ \mathbf k_t,\ \mathbf v_t$ be the query, key and value projections of $\tau_t$. One can clearly decompose masked self-attention as follows:
 
-$$Attn(t) = \text{softmax}\left(\mathbf{Q}_{t} \mathbf{K^T}_{t} \right)\mathbf{V}_{t} = \begin{bmatrix}
+$$Attn(t) = \text{softmax}\left(\mathbf Q_t \mathbf{K^T}_{t} \right)\mathbf V_t = \begin{bmatrix}
     Attn(t-1)\\
-    \mathbf{a}_t
+    \mathbf a_t
 \end{bmatrix} 
 \tag{1}$$
 
@@ -64,16 +64,16 @@ $$Attn(t) = \text{softmax}\left(\mathbf{Q}_{t} \mathbf{K^T}_{t} \right)\mathbf{V
 
 In its turn, the last row is decomposed as
 
-$$\mathbf{a}_t \equiv
-    \text{softmax}\left(\mathbf{q}_t  \begin{bmatrix} \mathbf{K}_{t-1}^\mathbf{T},\ \mathbf{k}_t^\mathbf{T} \end{bmatrix}\right)
+$$\mathbf a_t \equiv
+    \text{softmax}\left(\mathbf q_t  \begin{bmatrix} \mathbf K_{t-1}^\mathbf{T},\ \mathbf k_t^\mathbf{T} \end{bmatrix}\right)
     \begin{bmatrix}
-    \mathbf{V}_{t-1} \\
-    \mathbf{v}_t
+    \mathbf V_{t-1} \\
+    \mathbf v_t
 \end{bmatrix}
 \tag{2}
 $$
 
-Since attention of the previous $i<t$ tokens does not change, it suffices to calculate only this attention vector at each step $t$, while appending key- and value-projections of the last token to the KV cache $(\mathbf{K}_t, \mathbf{V}_t)$. This fact will be widely used in the further derivations. As a result, the computation complexity decreases from $\mathcal{O}((t_0+t)^2d)$ to $\mathcal{O}((t_0 + t)d)$ per step, or $\mathcal{O}((t_0 t+ t^2/2)d)$ in total — however, at the cost of keeping the accumulated cache in HBM. As long as the prefix length is small this is not a problem, but for large token contexts it becomes a dominant constraint both in terms of size and memory access speed.
+Since attention of the previous $i<t$ tokens does not change, it suffices to calculate only this attention vector at each step $t$, while appending key- and value-projections of the last token to the KV cache $(\mathbf K_t, \mathbf V_t)$. This fact will be widely used in the further derivations. As a result, the computation complexity decreases from $\mathcal{O}((t_0+t)^2d)$ to $\mathcal{O}((t_0 + t)d)$ per step, or $\mathcal{O}((t_0 t+ t^2/2)d)$ in total — however, at the cost of keeping the accumulated cache in HBM. As long as the prefix length is small this is not a problem, but for large token contexts it becomes a dominant constraint both in terms of size and memory access speed.
 
 
 
@@ -83,11 +83,11 @@ Since attention of the previous $i<t$ tokens does not change, it suffices to cal
 <!-- or Arithmetic Intensity of Loading GPU and HBM -->
 Modern GPU hardware has computational capacity orders of magnitude higher than memory bandwidth. This allows efficient parallel attention computations, e.g. in cross-attention, but becomes a bottleneck in autoregressive decoding, where data has to travel back and forth from HBM to SRAM/registers (**bandwidth bound**). This necessitates various optimisations and modifications of self-attention calculations, all of which try to reduce memory overheads first. To properly describe how effectively this can be done one can employ the notion of <u>**arithmetic intensity**, defined as the number of arithmetic operations per byte of memory access required to run the computation</u>:
 
-$$\alpha=\frac{\text{\#FLOPS}}{\text{\#bytes}} \tag{3}$$
+$$\alpha=\frac{\text{\char35 FLOPS}}{\text{\char35 bytes}} \tag{3}$$
 
 Applied to **[Eq. 2](#eq-2)** (computing the attention for a single query vector against a sequence), and then summed up for tokens $1,\dots,t$, this yields
 
-$$\alpha\propto\frac{\overbrace{(t_0t+t^2/2)d}^{\text{attn.}}\ \ \ \ \ \ \ \ \ \ \ \ \ \  +\ \ \ \ \ \ \ \ \ \ \  \overbrace{\ td^2}^{\text{proj. } \mathbf{W}^{Q,K,V}\text{/head} \times H \text{ heads}}}{\underbrace{(t_0t+t^2/2)d}_{\text{KV cache}} + \underbrace{(t_0t+t^2/2)H}_{\text{attn. scores} \times H \text{ heads}} + \underbrace{td^2}_{\text{proj. weights } \mathbf{W}^{Q,K,V}}\ \ \ } \equiv \frac{(t_0+t/2)d + d^2}{(t_0+t/2)(d+H)+d^2}<1$$
+$$\alpha\propto\frac{\overbrace{(t_0t+t^2/2)d}^{\text{attn.}}\ \ \ \ \ \ \ \ \ \ \ \ \ \  +\ \ \ \ \ \ \ \ \ \ \  \overbrace{\ td^2}^{\text{proj. } \mathbf W^{Q,K,V}\text{/head} \times H \text{ heads}}}{\underbrace{(t_0t+t^2/2)d}_{\text{KV cache}} + \underbrace{(t_0t+t^2/2)H}_{\text{attn. scores} \times H \text{ heads}} + \underbrace{td^2}_{\text{proj. weights } \mathbf W^{Q,K,V}}\ \ \ } \equiv \frac{(t_0+t/2)d + d^2}{(t_0+t/2)(d+H)+d^2}<1$$
 
 During the course of the current discussion this is a target function that has to be **maximised**.
 
@@ -119,7 +119,7 @@ Once we're close to our peak teraflops, we are considered to be **compute bound*
 
 Given $H$ query heads, the number of key-value heads is defined as $G=H/g$, where $g$ is the number of query heads in each group corresponding to one key-value pair, while the dimension of key-value heads is still the same as query heads ($d/H$). If $g=1$, GQA turns into MHA. The larger the group size, the less memory is necessary to allocate for KV cache — however, at the cost of decreased quality of attention approximation. Since larger models suffer relatively less from memory bandwidth overhead while scaling $H$ as model size increases, GQA scales the arithmetic intensity of attention in _the long context_ as
 
-$$\alpha \propto \frac{\overbrace{(t_0t+t^2/2)d}^{\text{same as above}} \ \ \ \ \ \ \ \ \ \ +\ \ \ \ \ \  \overbrace{t(d^2 + (H/g)(d \cdot d/H))}^{\text{proj.: } \mathbf{W}^Q + \mathbf{W}^{K,V}}}{\underbrace{(t_0t+t^2/2)d/g}_{\text{reduced cache}} + (t_0t+t^2/2)H + \underbrace{t(d^2 + d^2/g)}_{\text{weights: } \mathbf{W}^Q + \mathbf{W}^{K,V}}} \equiv \frac{(t_0+t/2)d + d^2(1+g^{-1})}{(t_0+t/2)(dg^{-1} + H) + d^2(1+g^{-1})} \approx g$$
+$$\alpha \propto \frac{\overbrace{(t_0t+t^2/2)d}^{\text{same as above}} \ \ \ \ \ \ \ \ \ \ +\ \ \ \ \ \  \overbrace{t(d^2 + (H/g)(d \cdot d/H))}^{\text{proj.: } \mathbf W^Q + \mathbf W^{K,V}}}{\underbrace{(t_0t+t^2/2)d/g}_{\text{reduced cache}} + (t_0t+t^2/2)H + \underbrace{t(d^2 + d^2/g)}_{\text{weights: } \mathbf W^Q + \mathbf W^{K,V}}} \equiv \frac{(t_0+t/2)d + d^2(1+g^{-1})}{(t_0+t/2)(dg^{-1} + H) + d^2(1+g^{-1})} \approx g$$
 
 for $t_0 + t/2 \gg (g+1)d$ and $g \ll d_{\text{head}}$ (or once FlashAttention removes the $H$ term).
 
@@ -170,14 +170,14 @@ The algorithm, presented in [Milakov and Gimelshein (2018)](https://arxiv.org/ab
 
 For masked self-attention, given timestep $t$, the last $t$-token queries keys and aggregates values as follows:
 
-$$\displaystyle\text{softmax}\left(\mathbf{q}_t \mathbf{K}_{t}^{\mathbf{T}}\right)
-= \frac{\mathop{\mathbf{exp}}(\mathbf{q}_t \mathbf{K}_t^\mathbf{T})}{\displaystyle\sum_{j=-t_0}^t \exp(\mathbf{q} _t \mathbf{k} _{j}^\mathbf{T})} \equiv \overbrace{\frac{\mathop{\mathbf{exp}}(\mathbf{q} _t \mathbf{K} _t^\mathbf{T} - m_t \mathbf{1})}{\underbrace{\sum_{j=-t_0}^t \exp(\mathbf{q}_t \mathbf{k} _j^\mathbf{T} - m_t)} _{l_t}}}^{\text{robust softmax: subtr. max score}} \equiv \frac{\mathop{\mathbf{exp}}(\mathbf{q}_t \mathbf{K}_t^\mathbf{T} - m_t \mathbf{1})}{\underbrace{l_{t-1} \underbrace{\exp(m_{t-1}-m_t)}_{\text{rescaling the sum}} + \exp(\mathbf{q} _t \mathbf{k}_t^\mathbf{T} - m_t)}_{\text{recursion over the index } j=-t_0,\dots,t}} \in \mathbb{R}^{1\times (t+t_0)} \tag{4}$$
+$$\displaystyle\text{softmax}\left(\mathbf q_t \mathbf K_{t}^{\mathbf{T}}\right)
+= \frac{\mathop{\mathbf{exp}}(\mathbf q_t \mathbf K_t^\mathbf{T})}{\displaystyle\sum_{j=-t_0}^t \exp(\mathbf q_t \mathbf k_{j}^\mathbf{T})} \equiv \overbrace{\frac{\mathop{\mathbf{exp}}(\mathbf q_t \mathbf K_t^\mathbf{T} - m_t \mathbf 1)}{\underbrace{\sum_{j=-t_0}^t \exp(\mathbf q_t \mathbf k_j^\mathbf{T} - m_t)}_{\ l_t}}}^{\text{robust softmax: subtr. max score}} \equiv \frac{\mathop{\mathbf{exp}}(\mathbf q_t \mathbf K_t^\mathbf{T} - m_t \mathbf{1})}{\underbrace{l_{t-1} \underbrace{\exp(m_{t-1}-m_t)}_{\text{rescaling the sum}} + \exp(\mathbf q_t \mathbf k_t^\mathbf{T} - m_t)}_{\text{recursion over the index } j=-t_0,\dots,t}} \in \mathbb{R}^{1\times (t+t_0)} \tag{4}$$
 
 where here and below bold $\mathop{\mathbf{exp}}: \mathbb{R}^{1\times (t_0+t)} \rightarrow \mathbb{R}^{1\times (t_0+t)}$ exponentiates each input row-vector's entry independently; $\mathbf{1}\equiv\mathbf{1}_{1\times (t_0+t)}$ is a row-vector of ones; $m_j$ is a recursively updated maximum attention score, introduced for numerical stability (to prevent overflow):
 
-$$m_j := \max(m_{j-1}, \mathbf{q} _t \mathbf{k}_j^\mathbf{T}), \quad j=\overline{-t_0,t}; \quad m_{-t_0-1}:=-\infty$$
+$$m_j := \max(m_{j-1}, \mathbf q_t \mathbf k_j^\mathbf{T}), \quad j=\overline{-t_0,t}; \quad m_{-t_0-1}:=-\infty$$
 
-and $l_j$ is a recursively updated sum of exponents of $(\mathbf{q}_t \mathbf{k}^\mathbf{T}_j - m_j)$ scores, with $l_{-t_0-1}:=0$. Both statistics are scalar numbers, which can be updated in parallel. This algorithm does not change calculation complexity, but decreases the number of accesses to HBM (at each step $t$) from $4(t+t_0)$ to $3(t+t_0)$ during decoding, while leaving space complexity unchanged.
+and $l_j$ is a recursively updated sum of exponents of $(\mathbf q_t \mathbf k_j^\mathbf{T} - m_j)$ scores, with $l_{-t_0-1}:=0$. Both statistics are scalar numbers, which can be updated in parallel. This algorithm does not change calculation complexity, but decreases the number of accesses to HBM (at each step $t$) from $4(t+t_0)$ to $3(t+t_0)$ during decoding, while leaving space complexity unchanged.
 
 </details>
 
@@ -196,17 +196,17 @@ Introduced in [Rabe and Staats (2022)](https://arxiv.org/abs/2112.05682), this i
 
 Applying this idea to the online softmax formula [above](#online-softmax), one obtains an expression for _lazy_ self-attention for the last token:
 
-$$\displaystyle \mathbf{a}_t = \frac{\overbrace{\displaystyle\sum_{j'=-t_0}^{t} \exp(\mathbf{q} _t \mathbf{k}_{j'}^\mathbf{T}) \mathbf{v} _{j'}}^{\text{running weighted sum (not norm.) } \mathbf{v}^*_t}}{\underbrace{\displaystyle\sum_{j=-t_0}^t \exp(\mathbf{q}_t \mathbf{k} _{j}^\mathbf{T})}_{\text{not normalized } l_t}} \equiv \frac{\mathbf{v}^*_{t-1}\overbrace{\exp(m_{t-1}-m_t)}^{\text{rescaling old } \mathbf{v}^*} +\exp(\mathbf{q} _t \mathbf{k} _t^\mathbf{T} - m_t) \mathbf{v} _t}{\underbrace{l_{t-1} \exp(m_{t-1}-m_t)+ \exp(\mathbf{q} _t \mathbf{k} _t^\mathbf{T} - m_t)}_{\text{same trick as above}}}= \frac{\text{updatable } \mathbf{v}^*_t}{\text{updatable } l_t} \tag{5}$$
+$$\displaystyle \mathbf a_t = \frac{\overbrace{\displaystyle\sum_{j'=-t_0}^{t} \exp(\mathbf q_t \mathbf k_{j'}^\mathbf{T}) \mathbf v_{j'}}^{\text{running weighted sum (not norm.) } \mathbf v^{\ast}_t}}{\underbrace{\displaystyle\sum_{j=-t_0}^t \exp(\mathbf q_t \mathbf k_{j}^\mathbf{T})}_{\text{not normalized } l_t}} \equiv \frac{\mathbf v^\ast_{t-1}\overbrace{\exp(m_{t-1}-m_t)}^{\text{rescaling old } \mathbf v^\ast} +\exp(\mathbf q_t \mathbf k_t^\mathbf{T} - m_t) \mathbf v_t}{\underbrace{l_{t-1} \exp(m_{t-1}-m_t)+ \exp(\mathbf q_t \mathbf k_t^\mathbf{T} - m_t)}_{\text{same trick as above}}}= \frac{\text{updatable } \mathbf v^{\ast}_t}{\text{updatable } l_t} \tag{5}$$
 
 <!-- overbrace exp qk-m_t as p - will be used later -->
 
-Where the sum in the numerator $\mathbf{v}^*_{j'} \in \mathbb{R}^d,\ \mathbf{v}^*_{-t_0-1}:=\mathbf{0}$ is calculated recursively over $j'=\overline{-t_0,t}$; and $l_j,\ m_j$ are calculated in the same manner as above; division $\mathbf{v}^*_t/l_t$ is performed at the end.
+Where the sum in the numerator $\mathbf v^\ast_{j'} \in \mathbb R^d,\ \mathbf v^{\ast}_{-t_0-1}:=\mathbf 0$ is calculated recursively over $j'=\overline{-t_0,t}$; and $l_j,\ m_j$ are calculated in the same manner as above; division $\mathbf v^{\ast}_t/l_t$ is performed at the end.
 
-By storing the sum $\mathbf{v}^*_t$ in on-chip memory, this attention algorithm never fully materialises the matrices, requiring only $\mathcal{O}(\log t)$ memory _wrt. sequence length_ to store an additional index into the list of queries, as opposed to $\mathcal{O}(t^2)$ of standard calculation. Since all the intermediate parts of the matrix $\mathbf{v}^*_{(\cdot)}$ are forgotten over the course of summation, the authors apply checkpointing of the gradients to the summing function to further reuse them in the backpropagation pass.
+By storing the sum $\mathbf v^{\ast}_t$ in on-chip memory, this attention algorithm never fully materialises the matrices, requiring only $\mathcal{O}(\log t)$ memory _wrt. sequence length_ to store an additional index into the list of queries, as opposed to $\mathcal{O}(t^2)$ of standard calculation. Since all the intermediate parts of the matrix $\mathbf v^{\ast}_{(\cdot)}$ are forgotten over the course of summation, the authors apply checkpointing of the gradients to the summing function to further reuse them in the backpropagation pass.
 
 </details>
 
-In modern **attention kernels**, e.g. in the **FlashAttention** family, the operations of updating stored intermediate results ($l_t$, $m_t$ and $\mathbf{v}^*_t$) are fused with matrix multiplications inside kernels to fully utilize GPU gates.
+In modern **attention kernels**, e.g. in the **FlashAttention** family, the operations of updating stored intermediate results ($l_t$, $m_t$ and $\mathbf v^{\ast}_t$) are fused with matrix multiplications inside kernels to fully utilize GPU gates.
 
 <a id="blocked-computation"></a>
 
@@ -223,17 +223,17 @@ Each output row of attention only needs a corresponding row of the $Q$ matrix an
 
 Firstly, matrices are blocked as follows:
 
-0) During the **prefilling** phase, $\mathbf{Q}$ is split into $T_Q=\lceil t_0/B_Q\rceil$ blocks and $\mathbf{K}, \mathbf{V}$ are split into $T_{KV}=\lceil t_0/B_{KV}\rceil$ blocks along the sequence dimension (rowwise) to fit into SRAM.
-1) In the **decoding** phase $\mathbf{Q}$ may be split into blocks of size $1$, of size equal to the number of generated tokens (**chunked decoding** or **speculative decoding** ($B_Q>1$)), or the number of stacked tokens $g$ of a Q-group in the case of [**GQA**](#gqa). At the same time, the refilled KV cache is tiled on the go. $T_Q$ — number of query tiles processed in parallel — is usually $1$. _In case of **large speculative trees** it is_ $>1$.
+0) During the **prefilling** phase, $\mathbf Q$ is split into $T_Q=\lceil t_0/B_Q\rceil$ blocks and $\mathbf K, \mathbf V$ are split into $T_{KV}=\lceil t_0/B_{KV}\rceil$ blocks along the sequence dimension (rowwise) to fit into SRAM.
+1) In the **decoding** phase $\mathbf Q$ may be split into blocks of size $1$, of size equal to the number of generated tokens (**chunked decoding** or **speculative decoding** ($B_Q>1$)), or the number of stacked tokens $g$ of a Q-group in the case of [**GQA**](#gqa). At the same time, the refilled KV cache is tiled on the go. $T_Q$ — number of query tiles processed in parallel — is usually $1$. _In case of **large speculative trees** it is_ $>1$.
     > To follow the tradition of the previous denotations, in such cases index variable $i$ can be substituted with the "last" index $t$. However, for the sake of generality, $i$ is used here.
 
-Then inside two nested loops — over blocks of $Q$ and $K,V$ — the attention, calculated for the blocks $\mathbf{Q}_{\# i}:=[\mathbf{q}^\mathbf{T}_{iB_Q},\dots,\mathbf{q}^\mathbf{T}_{(i+1)B_Q-1}]^\mathbf{T}$ and $\mathbf{K}_{\#j},\mathbf{V}_{\#j}$ (defined analogously) at each step $i,j$ with indexing over blocks (indicated using hash) and dropped normalisation term, looks like this:
+Then inside two nested loops — over blocks of $Q$ and $K,V$ — the attention, calculated for the blocks $\mathbf Q_{\char35  i}:=[\mathbf q_{iB_Q}^\mathbf{T},\dots,\mathbf q_{(i+1)B_Q-1}^\mathbf{T}]^\mathbf{T}$ and $\mathbf K_{\char35 j},\mathbf V_{\char35 j}$ (defined analogously) at each step $i,j$ with indexing over blocks (indicated using hash) and dropped normalisation term, looks like this:
 
 <a id="eq-6"></a>
 
-$$\mathbf{O}_{ij}= \overbrace{\mathop{\mathrm{diag}}^{-1}}^{\text{rowwise div.}} \left(\underbrace{\sum_{j''=1}^{j} \overbrace{\mathop{\mathrm{rowsum}}}^{\text{horiz. sum}}\mathop{\mathbf{exp}}(\mathbf{Q}_{\#i} \mathbf{K}_{\#j''}^\mathbf{T} - \mathbf{m}_{ij}\mathbf{1})}_{\mathbf{l}_{ij}\text{ - ``denominator''}}\right)\ \underbrace{\displaystyle\sum_{j'=1}^j \left[\overbrace{\mathop{\mathbf{exp}}(\mathbf{Q}_{\#i} \mathbf{K}_{\#j'}^\mathbf{T} - \mathbf{m}_{ij}\mathbf{1})}^{\mathbf{P}_{ij'}} \mathbf{V}_{\#j'}\right]}_{\text{``numerator''}} \in \mathbb{R}^{B_Q\times d} \tag{6}$$
+$$\mathbf O_{ij}= \overbrace{\mathop{\mathrm{diag}}^{-1}}^{\text{rowwise div.}} \left(\underbrace{\sum_{j''=1}^{j} \overbrace{\mathop{\mathrm{rowsum}}}^{\text{horiz. sum}}\mathop{\mathbf{exp}}(\mathbf Q_{\char35 i} \mathbf K_{\char35 j''}^\mathbf{T} - \mathbf m_{ij} \mathbf{1})}_{\mathbf l_{ij}\text{ - ``denominator''}}\right)\ \underbrace{\displaystyle\sum_{j'=1}^j \left[\overbrace{\mathop{\mathbf{exp}}(\mathbf Q_{\char35 i} \mathbf K_{\char35 j'}^\mathbf{T} - \mathbf m_{ij}\mathbf{1})}^{\mathbf P_{ij'}} \mathbf V_{\char35 j'}\right]}_{\text{``numerator''}} \in \mathbb R^{B_Q\times d} \tag{6}$$
 
-where $\mathop{\mathbf{exp}}: \mathbb{R}^{B_Q\times B_{KV}} \rightarrow \mathbb{R}^{B_Q\times B_{KV}}$ exponentiates its input matrix's entries independently; $\mathbf{l}_{ij}\in \mathbb{R}^{B_Q}$ is the accumulated sum of block sums of exponents; $\mathbf{m}_{ij}=\displaystyle\max_{j^\ast\le j}\mathop{\mathrm{rowmax}}(\mathbf{Q}_{\#i}\mathbf{K}_{\#j^\ast}^\mathbf{T})\in \mathbb{R}^{B_Q}$ is the running rowmax up to block $\#j$; and $\mathbf{1}\equiv \mathbf{1}_{1\times B_{KV}}$ is a row-vector of ones.
+where $\mathop{\mathbf{exp}}: \mathbb R^{B_Q\times B_{KV}} \rightarrow \mathbb R^{B_Q\times B_{KV}}$ exponentiates its input matrix's entries independently; $\mathbf l_{ij}\in \mathbb R^{B_Q}$ is the accumulated sum of block sums of exponents; $\mathbf m_{ij}=\displaystyle\max_{j^\ast\le j}\mathop{\mathrm{rowmax}}(\mathbf Q_{i} \mathbf K_{\char35 j^\ast}^\mathbf{T})\in \mathbb R^{B_Q}$ is the running rowmax up to block $\char35 j$; and $\mathbf 1 \equiv \mathbf 1_{1\times B_{KV}}$ is a row-vector of ones.
 
 > The intuition behind this formula can be built upon parallels made with [**Eq. (5)**](#lazy-attention): the left term in the formula represents the denominator (in vector form), while the sum on the right represents the updatable attention sum in matrix form.
 
@@ -243,41 +243,45 @@ Let's denote the following **blocked variables**:
 
 - running max:
 
-$$\mathbf{m} _{i,j} = \mathop{\mathbf{max}} \left(\mathbf{m} _{i,j-1},\  \mathop{\mathrm{rowmax}}(\mathbf{Q} _{\#i}\mathbf{K} _{\#j}^\mathbf{T})\right)$$
+<a style="indent=20%">
+
+$$\mathbf m_{i,j} = \mathop{\mathbf{max}} \left(\mathbf m_{i,j-1},\  \mathop{\mathrm{rowmax}}(\mathbf Q_{\char35 i}\mathbf K_{\char35 j}^\mathbf{T})\right)$$
+
+</a>
 
 - scaling factor:
 
-$$\mathbf{r}_{ij}= \mathop{\mathbf{exp}}(\mathbf{m} _{i,j-1} - \mathbf{m} _{i,j})$$
+$$\mathbf r_{ij}= \mathop{\mathbf{exp}}(\mathbf m_{i,j-1} - \mathbf m_{i,j})$$
 
 - new contribution scores exponentiated and scaled:
 
-$$\mathbf{P} _{ij}= \mathop{\mathbf{exp}}(\mathbf{Q} _{\#i}\mathbf{K} _{\#j}^\mathbf{T} - \mathbf{m} _{i,j}\mathbf{1}) \in \mathbb{R}^{B_Q \times B_{KV}}$$
+$$\mathbf P_{ij}= \mathop{\mathbf{exp}}(\mathbf Q_{\char35 i}\mathbf K_{\char35 j}^\mathbf{T} - \mathbf m_{i,j}\mathbf{1}) \in \mathbb{R}^{B_Q \times B_{KV}}$$
 
 - running sum of exponents:
 
-$$\mathbf{l} _{ij} =\mathbf{r} _{ij}\odot\mathbf{l} _{i, j-1} + \mathop{\mathrm{rowsum}}\mathbf{P} _{ij} \in \mathbb{R}^{B_Q}$$
+$$\mathbf l_{ij} =\mathbf r_{ij}\odot\mathbf l_{i, j-1} + \mathop{\mathrm{rowsum}}\mathbf P_{ij} \in \mathbb R^{B_Q}$$
 
-_Note that rowwise division by this sum using the left-side operator $\mathop{\mathrm{diag}}^{-1}(\mathbf{l}_{ij})$ is performed once recursive statistics are already computed ($j=T_{KV}$)._
+_Note that rowwise division by this sum using the left-side operator $\mathop{\mathrm{diag}}^{-1}(\mathbf l_{ij})$ is performed once recursive statistics are already computed ($j=T_{KV}$)._
 
 <a id="eq-7"></a>
 
-> In **FlashAttention-1**, the output block is recurrently updated $\mathbf{O}_{ij} \leftarrow \mathbf{O}_{i,j-1}$ on every inner iteration, requiring repeated division and un-division by $\mathbf{l}$:
+> In **FlashAttention-1**, the output block is recurrently updated $\mathbf O_{ij} \leftarrow \mathbf O_{i,j-1}$ on every inner iteration, requiring repeated division and un-division by $\mathbf l$:
 >
-> $$\mathbf{O} _{ij} = \mathop{\mathrm{diag}}^{-1}(\mathbf{l} _{ij}) \left[\mathop{\mathrm{diag}}(\mathbf{l} _{i,j-1})\mathop{\mathrm{diag}}(\mathbf{r} _{ij})\mathbf{O} _{i,j-1} + \mathbf{P} _{ij}\mathbf{V} _{\#j}\right]$$
+> $$\mathbf O_{ij} = \mathop{\mathrm{diag}}^{-1}(\mathbf l_{ij}) \left[\mathop{\mathrm{diag}}(\mathbf l_{i,j-1})\mathop{\mathrm{diag}}(\mathbf r_{ij})\mathbf O_{i,j-1} + \mathbf P_{ij} \mathbf V_{\char35 j}\right]$$
 
-In **FlashAttention-2, the division by the sum of exponents** takes place only at the end of iterating over $j$ blocks, so the numerator is not rescaled by $\mathbf{l}_{i,\cdot}$ every time:
+In **FlashAttention-2, the division by the sum of exponents** takes place only at the end of iterating over $j$ blocks, so the numerator is not rescaled by $\mathbf l_{i,\cdot}$ every time:
 
-$$\mathbf{\tilde O} _{ij} = \overbrace{\mathop{\mathrm{diag}}(\mathbf{r} _{ij})}^{\text{rescaling old } \mathbf{\tilde O}} \mathbf{\tilde O} _{i,j-1} + \underbrace{\mathbf{P} _{ij} \mathbf{V} _{\#j}}_{\text{new contribution}} \tag{7}$$
+$$\mathbf{\tilde O} _{ij} = \overbrace{\mathop{\mathrm{diag}}(\mathbf r_{ij})}^{\text{rescaling old } \mathbf{\tilde O}} \mathbf{\tilde O} _{i,j-1} + \underbrace{\mathbf P_{ij} \mathbf V_{\char35 j}}_{\text{new contribution}} \tag{7}$$
 
 Finally, when $j=T_{KV}$, division is performed:
 
-$$\mathbf{O} _i = \mathop{\mathrm{diag}}^{-1}(\mathbf{l} _{i,T_{KV}})\mathbf{\tilde O} _{i,T_{KV}} \tag{7*}$$
+$$\mathbf O_i = \mathop{\mathrm{diag}}^{-1}(\mathbf l_{i,T_{KV}})\mathbf{\tilde O} _{i,T_{KV}} \tag{7*}$$
 
-And tracked statistics $\mathbf{l}_i$ and $\mathbf{m}_i$ are written to HBM, along with the output block $\mathbf{O}_{i}$.
+And tracked statistics $\mathbf l_i$ and $\mathbf m_i$ are written to HBM, along with the output block $\mathbf O_{i}$.
 
 The described steps are performed for the next $(i+1)$-th block of the $Q$ matrix. It is not difficult to notice that the algorithmic logic in FA-2 follows the one in [**Eq. 5**](#lazy-attention).
 
-At the end of this algorithm, i.e. once all the Q- and KV-blocks are traversed, the output is exact attention $Attn(t)\equiv [\mathbf{O}^\mathbf{T}_1,\dots]^\mathbf{T} \equiv [\mathbf{a}^\mathbf{T}_1,\dots,\mathbf{a}^\mathbf{T}_t ]^\mathbf{T}$ as in the formula given by [**Eq. (0)**](#eq-0).
+At the end of this algorithm, i.e. once all the Q- and KV-blocks are traversed, the output is exact attention $Attn(t)\equiv [\mathbf O^\mathbf{T}_1,\dots]^\mathbf{T} \equiv [\mathbf a^\mathbf{T}_1,\dots,\mathbf a^\mathbf{T}_t ]^\mathbf{T}$ as in the formula given by [**Eq. (0)**](#eq-0).
 
 </details>
 
@@ -308,9 +312,9 @@ $$\alpha \propto \frac{\overbrace{B_Q \  b \  T_Q \  L_{KV} \  d}^{\text{FA-2 at
 
 For speculative decoding when all draft tokens fit in one query tile, the expression simplifies ($T_Q=1, L_Q\equiv B_Q$).
 
-_Worth noticing that projections and FA-2 are actually performed by separate CUDA kernels, and the combined formula blurs things if (and only if) one of them goes compute-bound while the other stays memory-bound (e.g. with large batch size $b=256, B_Q=1$, **projection** becomes compute-bound). However, in this post we concentrate on memory-bound problems._
+_Worth noticing that projections and FA-2 are actually performed by separate CUDA kernels, and the combined formula blurs things if (and only if) one of them goes compute-bound while the other stays memory-bound (e.g. with large batch size_ $b=256, B_Q=1$_, **projection** becomes compute-bound). However, in this post we concentrate on memory-bound problems._
 
-The intensity naturally splits into two work modes (assuming $L_{KV}\gg gB_Q$, i.e. $Q,O$ memory operations are negligible):
+The intensity naturally splits into two work modes (assuming $L_{KV}\gg g B_Q$, i.e. $Q,O$ memory operations are negligible):
 - **Short context**: $L_{KV}b \ll (g+1)d \implies \alpha \propto b B_Q$
 - **Long context**: $L_{KV}b \gg (g+1)d \implies \alpha \propto g B_Q$
 
@@ -337,7 +341,7 @@ Even if hardware optimizations allow us to compute exact attention at 128k–1M 
 
 ## Positional Embeddings
 
-Traditional **positional encodings (PE)**, first introduced in ["Attention is All You Need" (Vaswani et al., 2017)](https://arxiv.org/abs/1706.03762), **add** positional information directly to the tokens' embeddings right before projection matrices ($\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V$) map the embeddings into query, key and value representations.
+Traditional **positional encodings (PE)**, first introduced in ["Attention is All You Need" (Vaswani et al., 2017)](https://arxiv.org/abs/1706.03762), **add** positional information directly to the tokens' embeddings right before projection matrices ($\mathbf W_Q, \mathbf W_K, \mathbf W_V$) map the embeddings into query, key and value representations.
 
 
 <details>
@@ -346,19 +350,19 @@ Traditional **positional encodings (PE)**, first introduced in ["Attention is Al
     <span class="icon"></span>
   </summary>
 
-Given a sequence of embeddings of tokens $\{\mathbf{e} _t\}$, positional embeddings $\{\mathbf{p}_t\}$ are added to the embeddings **before** they are fed into projection:
+Given a sequence of embeddings of tokens $\{\mathbf e_t\}$, positional embeddings $\{\mathbf p_t\}$ are added to the embeddings **before** they are fed into projection:
 
-$$\mathbf{e} _t \rightarrow \mathbf{e} _t + \mathbf{p} _t \in \mathbb{R}^{1\times d}$$
+$$\mathbf e_t \rightarrow \mathbf e_t + \mathbf p_t \in \mathbb R^{1\times d}$$
 
 where the row-vector of positional embeddings is defined (reordered) as:
 
-$$\mathbf{p} _t=\begin{bmatrix}\cos \theta_1 t,\ \sin \theta_1 t, \dots,\ \cos \theta_{d/2}t,\ \sin \theta_{d/2}t\end{bmatrix} \in \mathbb{R}^{1 \times d}$$
+$$\mathbf p_t=\begin{bmatrix}\cos \theta_1 t,\ \sin \theta_1 t, \dots,\ \cos \theta_{d/2}t,\ \sin \theta_{d/2}t\end{bmatrix} \in \mathbb R^{1 \times d}$$
 
 and $\theta_k=\frac{1}{10000^{2k/d}}$ is the positional frequency, where $10000$ is called the _base_.
 
 </details>
 
-Even though this formulation allows for incorporating information about <u>relative distances between tokens in the sequence</u> (see proof below), this information is later diluted by **arbitrarily learnt** projection matrices $\mathbf{W}_Q, \mathbf{W}_K$ and slips out from the dot product inside softmax, skewing attention scores.
+Even though this formulation allows for incorporating information about <u>relative distances between tokens in the sequence</u> (see proof below), this information is later diluted by **arbitrarily learnt** projection matrices $\mathbf W_Q, \mathbf W_K$ and slips out from the dot product inside softmax, skewing attention scores.
 
 <details>
   <summary style="text-indent: 40%;">
@@ -369,31 +373,31 @@ Even though this formulation allows for incorporating information about <u>relat
 The definition of PE has two nice **invariance** properties we are interested in:
 1) The relative distance between tokens $\tau_t$ and $\tau_{s}$ is the same as between $\tau_{t-h}$ and $\tau_{s-h}$:
 
-$$\lVert \mathbf{p} _t - \mathbf{p} _{s}\rVert \equiv \lVert \mathbf{p} _{t-h} - \mathbf{p} _{s-h}\rVert$$
+$$\lVert \mathbf p_t - \mathbf p_{s}\rVert \equiv \lVert \mathbf p_{t-h} - \mathbf p_{s-h}\rVert$$
 
 2) Their dot product is invariant:
 
-$$\langle \mathbf{p} _t, \mathbf{p} _{s}\rangle \equiv \langle \mathbf{p} _{t-h},\mathbf{p} _{s-h}\rangle$$
+$$\langle \mathbf p_t, \mathbf p_{s}\rangle \equiv \langle \mathbf p_{t-h},\mathbf p_{s-h}\rangle$$
 
 Let's focus on the first one.
 
-Firstly it's necessary to establish that a "$-h$" offset acts as an individual rotation of each pair of coordinates $\forall k=\overline{1,d/2}$. Taking into account the row-like nature of the vectors, one obtains:
+Firstly, it's necessary to establish that an $-h$ offset acts as an individual rotation of each pair of coordinates $\forall k=\overline{1,d/2}$. Taking into account the row-like nature of the vectors, one obtains:
 
-$$\begin{bmatrix}\cos \theta_k(t-h)\\\sin\theta_k (t-h) \end{bmatrix}^\mathbf{T} \equiv \begin{bmatrix}\cos\theta_k t\cos\theta_k h + \sin\theta_k h\sin\theta_k t\\ \sin\theta_k t\cos\theta_k h - \sin\theta_k h\cos\theta_k t\end{bmatrix}^\mathbf{T} \equiv \Bigg[\underbrace{\begin{bmatrix}\cos\theta_k h & \sin\theta_k h\\-\sin \theta_k h & \cos \theta_k h \end{bmatrix}}_{\mathbf{R}^\mathbf{T} _{\theta_k h} \text{ - rotation by angle } -\theta_k h} \begin{bmatrix}\cos \theta_k t\\ \sin\theta_k t\end{bmatrix}\Bigg]^\mathbf{T} \equiv \begin{bmatrix}\cos \theta_k t\\ \sin\theta_k t\end{bmatrix}^\mathbf{T} \mathbf{R}_{\theta_k h}$$
+$$\begin{bmatrix}\cos \theta_k (t-h)\\\sin\theta_k (t-h) \end{bmatrix}^\mathbf{T} \equiv \begin{bmatrix}\cos\theta_k t\cos\theta_k h + \sin\theta_k h\sin\theta_k t\\ \sin\theta_k t\cos\theta_k h - \sin\theta_k h\cos\theta_k t\end{bmatrix}^\mathbf{T} \equiv \Bigg[\underbrace{\begin{bmatrix}\cos\theta_k h & \sin\theta_k h\\-\sin \theta_k h & \cos \theta_k h \end{bmatrix}}_{\mathbf R_{\theta_k h}^\mathbf{T} \text{ - rotation by angle } -\theta_k h} \begin{bmatrix}\cos \theta_k t\\ \sin\theta_k t\end{bmatrix}\Bigg]^\mathbf{T} \equiv \begin{bmatrix}\cos \theta_k t\\ \sin\theta_k t\end{bmatrix}^\mathbf{T} \mathbf R_{\theta_k h}$$
 
 _Following the tradition outlined before, $\tau_t$ is the last generated token at moment $t$, thus the offset is negative. However, this is only conventional._
 
 Since each such operator is a rotation matrix, it's **orthogonal**, meaning it preserves norms and angles, hence:
 
-$$\displaystyle\left\lVert \mathbf{R}^\mathbf{T} _{\theta_k h}\left( \begin{bmatrix}\cos \theta_k t \\\sin\theta_k t\end{bmatrix} - \begin{bmatrix}\cos \theta_k s\\\sin\theta_k s\end{bmatrix}\right) \right\rVert \equiv \displaystyle\left\lVert \begin{bmatrix}\cos \theta_k t \\\sin\theta_k t\end{bmatrix} - \begin{bmatrix} \cos \theta_k s \\ \sin\theta_k s\end{bmatrix} \right\rVert \tag{*}$$
+$$\displaystyle\left\lVert \mathbf R^\mathbf{T}_{\theta_k h}\left( \begin{bmatrix}\cos \theta_k t \\\sin\theta_k t\end{bmatrix} - \begin{bmatrix}\cos \theta_k s\\\sin\theta_k s\end{bmatrix}\right) \right\rVert \equiv \displaystyle\left\lVert \begin{bmatrix}\cos \theta_k t \\\sin\theta_k t\end{bmatrix} - \begin{bmatrix} \cos \theta_k s \\ \sin\theta_k s\end{bmatrix} \right\rVert \tag{*}$$
 
 Since each such rotation matrix acts on an individual pair of coordinates, the whole action of them together can be represented by their diagonal composition:
 
-$$\mathbf{R} _{\Theta, h} = \mathop{\mathrm{diag}}[\mathbf{R}_{\theta_1 h}, \dots, \mathbf{R} _{\theta_{d/2} h}] \in \mathbb{R}^{d\times d}$$
+$$\mathbf R_{\Theta, h} = \mathop{\mathrm{diag}}[\mathbf R_{\theta_1 h}, \dots, \mathbf R_{\theta_{d/2} h}] \in \mathbb R^{d\times d}$$
 
 This matrix is orthogonal (independent pairs of rows and columns) and rotates each $k$-th pair of coordinates of the $\mathbf{p}$ vector. Hence it preserves norms and angles:
 
-$$\lVert \mathbf{p} _{t-h} - \mathbf{p} _{s-h}\rVert \equiv \lVert (\mathbf{p} _t - \mathbf{p} _{s}) \mathbf{R} _{\Theta, h}\rVert \equiv \lVert \mathbf{p} _{t} - \mathbf{p} _{s}\rVert$$
+$$\lVert \mathbf p_{t-h} - \mathbf p_{s-h}\rVert \equiv \lVert (\mathbf p_t - \mathbf p_{s}) \mathbf R_{\Theta, h}\rVert \equiv \lVert \mathbf p_{t} - \mathbf p_{s}\rVert$$
 
 _Note that since we operate on row-vectors, the matrix is applied from the right._
 
@@ -402,10 +406,10 @@ _Note that since we operate on row-vectors, the matrix is applied from the right
 The second statement can be proved in the same manner.
 
 **Remark:**
-The introduced operator $\mathbf{R}_{\Theta, h}$ applied to any position translates it into the token's $-h$ position, while $\mathbf{R}_{\Theta, h}^\mathbf{T}$ translates it into position $+h$. The RoPE paper uses column-vectors, and thus in the context of RoPE these matrices work vice versa — through transposition, which will be indicated by $\mathbf{T}$ at the top of the operator.
+The introduced operator $\mathbf R_{\Theta, h}$ applied to any position translates it into the token's $-h$ position, while $\mathbf R_{\Theta, h}^\mathbf{T}$ translates it into position $+h$. The RoPE paper uses column-vectors, and thus in the context of RoPE these matrices work vice versa — through transposition, which will be indicated by $\mathbf{T}$ at the top of the operator.
 This allows reformulating any position sum or difference as:
 
-$$\mathbf{R} _{\Theta, h-s}\equiv \mathbf{R} _{\Theta, h}\mathbf{R}^\mathbf{T} _{\Theta, s} \equiv (\mathbf{R}^\mathbf{T} _{\Theta, h}\mathbf{R} _{\Theta, s})^\mathbf{T} \equiv \mathbf{R}^\mathbf{T} _{\Theta, s-h}$$
+$$\mathbf R_{\Theta, h-s}\equiv \mathbf R_{\Theta, h} \mathbf R^\mathbf{T}_{\Theta, s} \equiv (\mathbf R^\mathbf{T}_{\Theta, h}\mathbf R_{\Theta, s})^\mathbf{T} \equiv \mathbf R^\mathbf{T}_{\Theta, s-h}$$
 
 </details>
 
@@ -417,15 +421,15 @@ $$\mathbf{R} _{\Theta, h-s}\equiv \mathbf{R} _{\Theta, h}\mathbf{R}^\mathbf{T} _
 
 If we consider a pair of tokens such that $\tau_t$ queries token $\tau_{s}$ as a key, inside the softmax operation one has:
 
-$$\overbrace{(\mathbf{e} _t+\mathbf{p} _t)\mathbf{W} _Q}^{\mathbf{q} _t} \cdot(\overbrace{(\mathbf{e} _{s}+\mathbf{p} _{s})\mathbf{W} _K}^{\mathbf{k} _{s}})^\mathbf{T} = (\mathbf{e} _t+\mathbf{p} _t)\mathbf{W} _Q \mathbf{W} _K^\mathbf{T}(\mathbf{e} _{s}+\mathbf{p} _{s})^\mathbf{T}$$
+$$\overbrace{(\mathbf e_t+\mathbf p_t)\mathbf W_Q}^{\mathbf q_t} \cdot(\overbrace{(\mathbf e_{s}+\mathbf p_{s})\mathbf W_K}^{\mathbf k_s})^\mathbf{T} = (\mathbf e_t+\mathbf p_t)\mathbf W_Q \mathbf W_K^\mathbf{T}(\mathbf e_s+\mathbf p_s)^\mathbf{T}$$
 
-Since projection matrices $\mathbf{W} _Q, \mathbf{W} _K$ are arbitrary, their product $\mathbf{W} _Q \mathbf{W} _K^\mathbf{T}$ is generally not an orthogonal matrix, and thus does not preserve relative distances and dot products, that is:
+Since projection matrices $\mathbf W_Q, \mathbf W_K$ are arbitrary, their product $\mathbf W_Q \mathbf W_K^\mathbf{T}$ is generally not an orthogonal matrix, and thus does not preserve relative distances and dot products, that is:
 
-$$\mathbf{p} _{t-h}\mathbf{W} _Q \mathbf{W} _K^\mathbf{T}\mathbf{p}^\mathbf{T} _{s-h} \equiv \mathbf{p} _t \mathbf{R} _{\Theta,h}\mathbf{W} _Q \mathbf{W} _K^\mathbf{T}\mathbf{R} _{\Theta,h}^\mathbf{T}\mathbf{p}^\mathbf{T} _{s} \ne \mathbf{p} _{t}\mathbf{W} _Q \mathbf{W} _K^\mathbf{T}\mathbf{p}^\mathbf{T} _{s}$$
+$$\mathbf p_{t-h}\mathbf W_Q \mathbf W_K^\mathbf{T}\mathbf p^\mathbf{T}_{s-h} \equiv \mathbf p_t \mathbf R_{\Theta,h}\mathbf W_Q \mathbf W_K^\mathbf{T}\mathbf R_{\Theta,h}^\mathbf{T}\mathbf p^\mathbf{T}_{s} \ne \mathbf p_t\mathbf W_Q \mathbf W_K^\mathbf{T}\mathbf p^\mathbf{T}_{s}$$
 
 and, consequently,
 
-$$\lVert \mathbf{p} _{t-h}\mathbf{W} _Q - \mathbf{p} _{s-h}\mathbf{W} _K\rVert \equiv \lVert \mathbf{p} _t\mathbf{R} _{\Theta,h}\mathbf{W} _Q - \mathbf{p} _{s}\mathbf{R} _{\Theta,h}\mathbf{W} _K\rVert \ne \lVert \mathbf{p} _{t}\mathbf{W} _Q - \mathbf{p} _{s}\mathbf{W} _K\rVert$$
+$$\lVert \mathbf p_{t-h}\mathbf W_Q - \mathbf p_{s-h}\mathbf W_K\rVert \equiv \lVert \mathbf p_t\mathbf R_{\Theta,h} \mathbf W_Q - \mathbf p_{s}\mathbf R_{\Theta,h}\mathbf W_K\rVert \ne \lVert \mathbf p_t \mathbf W_Q - \mathbf p_s\mathbf W_K\rVert$$
 
 </details>
 
@@ -444,11 +448,11 @@ $$\lVert \mathbf{p} _{t-h}\mathbf{W} _Q - \mathbf{p} _{s-h}\mathbf{W} _K\rVert \
 
 Applying RoPE to self-attention in softmax for tokens $\tau_t, \tau_s$ as above, one obtains:
 
-$$\mathbf{q} _t \mathbf{k} _{s}^\mathbf{T} = (\mathbf{e} _t \mathbf{W} _Q) \underbrace{\mathbf{R} _{\Theta,t}^\mathbf{T}\mathbf{R} _{\Theta,s}}_{\text{applied after projection}}(\mathbf{e} _s\mathbf{W}_K)^\mathbf{T} = \mathbf{e} _t \mathbf{W} _Q \mathbf{R} _{\Theta,t-s}^\mathbf{T}\mathbf{W} _K^\mathbf{T} \mathbf{e} _s^\mathbf{T}$$
+$$\mathbf q_t \mathbf k_s^\mathbf{T} = (\mathbf e_t \mathbf W_Q) \underbrace{\mathbf R_{\Theta,t}^\mathbf{T}\mathbf R_{\Theta,s}}_{\text{applied after projection}}(\mathbf e_s\mathbf W_K)^\mathbf{T} = \mathbf e_t \mathbf W_Q \mathbf R_{\Theta,t-s}^\mathbf{T}\mathbf W_K^\mathbf{T} \mathbf e_s^\mathbf{T}$$
 
 Obviously, in such a formulation, relative position information injected into attention scores is invariant wrt. any index and depends only on the offset $o=t-s$.
 
-> _**Note:** The $\mathbf{R}_{\Theta,\cdot}$ matrix, referred to as a **rotary matrix** in the paper, was introduced in the proof above._
+> _**Note:** The_ $\mathbf R_{\Theta,\cdot}$ _matrix, referred to as a **rotary matrix** in the paper, was introduced in the proof above._
 
 
 
@@ -491,7 +495,7 @@ Because these $(\boldsymbol{\lambda}, \hat{n})$ tuples are model-specific, exten
 ### Attention Sinks
 **Attention sinks** (described in the [StreamingLLM paper (Xiao et al., ICLR 2024)](https://proceedings.iclr.cc/paper_files/paper/2024/hash/5e5fd18f863cbe6d8ae392a93fd271c9-Abstract-Conference.html)) are specific initial tokens in a sequence (most notably the very first token, such as `<bos>`, or initial punctuation/newline tokens) that consistently receive disproportionately massive attention scores from almost all subsequent tokens across layers, even and especially when those initial tokens carry almost no semantic meaning.
 
-When a query token $\mathbf{q} _t$ does not need strong information from any specific past content token (i.e., the attention head wants to perform a near-no-op), it still has to put its probability mass somewhere, and the first `NOOP` token (beginning of the sequence) is the most appropriate place as it has no semantic connection to any token in the sequence (that is $\lVert \mathbf{v} _{\text{sink}}\rVert \approx 0$).
+When a query token $\mathbf q_t$ does not need strong information from any specific past content token (i.e., the attention head wants to perform a near-no-op), it still has to put its probability mass somewhere, and the first `NOOP` token (beginning of the sequence) is the most appropriate place as it has no semantic connection to any token in the sequence (that is $\lVert \mathbf v_{\text{sink}}\rVert \approx 0$).
 
 Attention Sinks are especially important in KV cache reduction techniques (sliding window, sparse attention), as dropping them from the KV cache distorts already established softmax distributions when all subsequent tokens lose their softmax dump target and redistribute that probability mass randomly across content tokens.
 
@@ -512,7 +516,7 @@ Introduced in ["Query-Aware Sparsity for Efficient Long-Context LLM Inference" (
 
 The algorithm consists of two stages performed during **decoding** (assuming $B_Q=1$):
 
-1. **Criticality estimation (upper-bound page scoring):** Quest estimates the criticality of pages by performing element-wise product between the current Query vector $\mathbf{q} _t$ and both Min Key and Max Key channelwise vectors in each KV cache page. Quest gets the sum of the per-channel maximal value for each page as the page criticality estimation.
+1. **Criticality estimation (upper-bound page scoring):** Quest estimates the criticality of pages by performing element-wise product between the current Query vector $\mathbf q_t$ and both Min Key and Max Key channelwise vectors in each KV cache page. Quest gets the sum of the per-channel maximal value for each page as the page criticality estimation.
 
     <p>
     <details>
@@ -523,15 +527,15 @@ The algorithm consists of two stages performed during **decoding** (assuming $B_
 
     Let's denote min and max vectors as:
 
-    $$\forall p\in \text{KV Cache pages}: p\mapsto (\mathbf{m}^p := \min_{j \in p}\mathbf{k} _j,\ \mathbf{M}^p := \max_{j \in p}\mathbf{k} _j)$$
+    $$\forall p\in \text{KV Cache pages}: p\mapsto (\mathbf m^p := \min_{j \in p}\mathbf k_j,\ \mathbf{M}^p := \max_{j \in p}\mathbf k_j)$$
 
-    Because coordinates of the current query vector $\mathbf{q} _t$ can be negative, multiplying element-wise by both bounds and taking the per-channel maximum guarantees an upper bound on the highest possible attention logit inside page $p$:
+    Because coordinates of the current query vector $\mathbf q_t$ can be negative, multiplying element-wise by both bounds and taking the per-channel maximum guarantees an upper bound on the highest possible attention logit inside page $p$:
 
-    $$U_p = \sum_{c=1}^{d_{\text{head}}} \max \left(q_{tc}\cdot m_c^p,\ q_{tc}\cdot M^p_c\right) \ge \max_{j \in p} \mathbf{q} _t \mathbf{k} _j^\mathbf{T}$$
+    $$U_p = \sum_{c=1}^{d_{\text{head}}} \max \left(q_{tc}\cdot m_c^p,\ q_{tc}\cdot M^p_c\right) \ge \max_{j \in p} \mathbf q_t \mathbf k_j^\mathbf{T}$$
 
     </details>
 
-2. **Sparse attention:** Exact attention is computed between the query vector $\mathbf{q} _t$ and only the selected Top-$\mathcal K$ KV cache pages (where $\mathcal{K}$ equals the token budget divided by page size, e.g., $4096 / 16 = 256$ pages).
+2. **Sparse attention:** Exact attention is computed between the query vector $\mathbf q_t$ and only the selected Top-$\mathcal K$ KV cache pages (where $\mathcal K$ equals the token budget divided by page size, e.g., $4096 / 16 = 256$ pages).
 
 > _Note:_ Due to low attention sparsity in the first two decoder layers, Quest is applied only from layer index $\ge 2$. Furthermore, because [Attention Sinks](#attention-sinks) attract massive logits for every query, the initial page naturally scores near the top of $U_p$ (and implementations typically pin both the first sink page and the latest active page unconditionally).
 
@@ -539,9 +543,9 @@ The algorithm consists of two stages performed during **decoding** (assuming $B_
 
 In the **long-context regime**, Quest does **not** actually increase attention's arithmetic intensity. Instead, **Quest speeds up memory-bound decoding by shrinking total HBM bytes read** by the factor:
 
-$$\frac{T_{KV} + B_{KV}\mathcal{K} _U}{L_{KV}} = \frac{1}{B_{KV}} + \frac{\mathcal{K} _U}{T_{KV}}$$
+$$\frac{T_{KV} + B_{KV}\mathcal K_U}{L_{KV}} = \frac{1}{B_{KV}} + \frac{\mathcal K_U}{T_{KV}}$$
 
-*(and total attention FLOPs by* $\frac{1}{B_{KV}} + \frac{\mathcal{K}}{T_{KV}}$), which also pushes the weight-bound vs. KV-cache-bound crossover far further out into the long-context regime than dense [FlashAttention-2](#fa2-intensity-analysis).
+*(and total attention FLOPs by* $\frac{1}{B_{KV}} + \frac{\mathcal K}{T_{KV}}$), which also pushes the weight-bound vs. KV-cache-bound crossover far further out into the long-context regime than dense [FlashAttention-2](#fa2-intensity-analysis).
 
 <details>
   <summary>
@@ -549,25 +553,25 @@ $$\frac{T_{KV} + B_{KV}\mathcal{K} _U}{L_{KV}} = \frac{1}{B_{KV}} + \frac{\mathc
     <span class="icon"></span>
   </summary>
 
-Fused into [PA](#pagedattention) and combined with [GQA](#gqa) ($g>1$), batched inference and speculative decoding ($B_Q>1$), and $t_0+t \approx T_{KV} B_{KV} =: L_{KV}$, where $T_{KV}$ is the **number of pages** in PagedAttention, $B_{KV}$ is the **page size** (tokens per page), $\mathcal{K}$ is the number of Top-K pages selected per query head (e.g., $256$), and $d = H \cdot d_{\text{head}}$:
+Fused into [PA](#pagedattention) and combined with [GQA](#gqa) ($g>1$), batched inference and speculative decoding ($B_Q>1$), and $t_0+t \approx T_{KV} B_{KV} =: L_{KV}$, where $T_{KV}$ is the **number of pages** in PagedAttention, $B_{KV}$ is the **page size** (tokens per page), $\mathcal K$ is the number of Top-K pages selected per query head (e.g., $256$), and $d = H \cdot d_{\text{head}}$:
 
 $$\alpha \propto \frac{\overbrace{B_Q(T_Q\ b)(\overbrace{T_{KV} \ d}^{\text{min/max}} +\overbrace{H\ T_{KV} \log{\mathcal K}}^{\text {top-K page sel.}} )}^{\text{criticality est.}} + \overbrace{B_Q(T_Q\ b)(B_{KV} \mathcal K) \  d}^{\text{PA + FA-2 attn.}}\ \  +\ B_Q(T_Q\ b) d^2 (1+g^{-1})}{\ \ \ \ \ \ \ \underbrace{g^{-1} (T_Q\ b)\ T_{KV}\ d}_{\text{minmax }\times \text{ each page}} \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ + \underbrace{\underbrace{g^{-1} (T_Q\ b)(B_{KV} \mathcal K_U)  \  d}_{\text{Top-K cache blocks}} + B_Q(T_Q\ b)\ d}_{\text{attn. throughput}} + d^2 (1+g^{-1})}$$
 
 Given $\log \mathcal K \ll d_{\text{head}}$, top-K selection term is absorbed by min/max computation term. Further simplification yields:
 
-$$\alpha \propto B_Q(T_Q b)\  g \cdot \frac{T_{KV} + B_{KV}\mathcal{K} + d(1+g^{-1})}{(T_Q b)(T_{KV} + B_{KV}\mathcal{K}_U + \underbrace{B_Q g}_{\text{negl. } Q\rightarrow O}) + d(1+g)}$$
+$$\alpha \propto B_Q(T_Q b)\  g \cdot \frac{T_{KV} + B_{KV}\mathcal K + d(1+g^{-1})}{(T_Q b)(T_{KV} + B_{KV}\mathcal K_U + \underbrace{B_Q g}_{\text{negl. } Q\rightarrow O}) + d(1+g)}$$
 
-Assuming $Q \rightarrow O$ input/output is negligible ($B_Q g \ll T_{KV} + B_{KV}\mathcal{K} _U$), this splits into two regimes:
+Assuming $Q \rightarrow O$ input/output is negligible ($B_Q g \ll T_{KV} + B_{KV}\mathcal K_U$), this splits into two regimes:
 
-- **Short context (projection weight-bound)**: $d(1+g) \gg (T_Q b)(T_{KV} + B_{KV}\mathcal{K} _U)$:
+- **Short context (projection weight-bound)**: $d(1+g) \gg (T_Q b)(T_{KV} + B_{KV}\mathcal K_U)$:
 
 $$\alpha \propto B_Q\  T_Q\  b$$
 
->*(In practice, whenever* $T_{KV} \le \mathcal{K}$*, Quest cannot prune any pages and is bypassed in favor of dense FA-2.)*
+>*(In practice, whenever* $T_{KV} \le \mathcal K$*, Quest cannot prune any pages and is bypassed in favor of dense FA-2.)*
 
-- **Long context (KV-cache / metadata-bound)**: $d(1+g) \ll (T_Q b)(T_{KV} + B_{KV}\mathcal{K} _U)$:
+- **Long context (KV-cache / metadata-bound)**: $d(1+g) \ll (T_Q b)(T_{KV} + B_{KV}\mathcal K_U)$:
 
-$$\alpha \propto B_Q g \cdot \frac{T_{KV} + B_{KV}\mathcal{K}}{T_{KV} + B_{KV}\mathcal{K} _U}$$
+$$\alpha \propto B_Q g \cdot \frac{T_{KV} + B_{KV}\mathcal K}{T_{KV} + B_{KV}\mathcal K_U}$$
 
   This further splits into two sub-regimes:
   - **Fixed Top-K budget** — minmax metadata scans dominate: 
@@ -576,13 +580,13 @@ $$\alpha \propto B_Q g \cdot \frac{T_{KV} + B_{KV}\mathcal{K}}{T_{KV} + B_{KV}\m
 
   - **Fixed sparsity ratio** — sparse KV loads dominate: 
   
-  $$\mathcal{K}/T_{KV} \gg 1/B_{KV} \implies \alpha \propto B_Q\ g\ \frac{\mathcal K}{\mathcal K_U}$$
+  $$\mathcal K /T_{KV} \gg 1/B_{KV} \implies \alpha \propto B_Q\ g\ \frac{\mathcal K}{\mathcal K_U}$$
 
 </details>
 <p>
 
 This highlights two fundamental limitations of Quest:
-1) Under [GQA](#gqa), independent per-head page selection incurs the $\mathcal{K} _U / \mathcal{K}$ union penalty in HBM reads. It drops because $g$ query heads sharing one physical KV head independently pick different Top-K pages, forcing the kernel to load the **union** of their pages (of size $\mathcal{K} _U \in [\mathcal{K}, \min(T_{KV}, g\mathcal{K})]$) from HBM.
+1) Under [GQA](#gqa), independent per-head page selection incurs the $\mathcal K_U / \mathcal K$ union penalty in HBM reads. It drops because $g$ query heads sharing one physical KV head independently pick different Top-K pages, forcing the kernel to load the **union** of their pages (of size $\mathcal K_U \in [\mathcal K, \min(T_{KV}, g\mathcal K)]$) from HBM.
 2) Channel-wise min/max box is a **loose, training-free heuristic** — a single outlier token or channel in a page inflates $U_p$ and causes false positives. [SeerAttention-R](#seerattention-r) directly addresses both by replacing the heuristic with a learned `AttnGate` that pools query heads per GQA group into one unified block mask.
 
 
@@ -590,7 +594,7 @@ This highlights two fundamental limitations of Quest:
 
 ### PagedAttention (vLLM TritonAttention kernel v1) + Quest
 
-Because PagedAttention decouples logical positions from physical HBM frames via `block_table`, integrating Quest requires **zero copying of the KV cache**: Stage 1 simply filters `block_table` down to the top-K physical page indices before handing it to the paged attention kernel. In the `repeat_interleave(g)` step **GQA** query heads diverge into separate page selections (producing $\mathcal{K} _U > \mathcal{K}$).
+Because PagedAttention decouples logical positions from physical HBM frames via `block_table`, integrating Quest requires **zero copying of the KV cache**: Stage 1 simply filters `block_table` down to the top-K physical page indices before handing it to the paged attention kernel. In the `repeat_interleave(g)` step **GQA** query heads diverge into separate page selections (producing $\mathcal K_U > \mathcal K$).
 
 
 <details>
