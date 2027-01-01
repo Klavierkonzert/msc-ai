@@ -123,9 +123,10 @@ $$\alpha \propto \frac{\overbrace{(t_0t+t^2/2)d}^{\text{same as above}} \ \ \ \ 
 
 for $t_0 + t/2 \gg (g+1)d$ and $g \ll d_{\text{head}}$ (or once FlashAttention removes the $H$ term).
 
+<a id="fig-gqa"></a>
 <!--set 50 or 70% size -->
-<img src="https://arxiv.org/html/2305.13245v3/images/gmq_architecture.png">
-<p align="center">Grouped query attention scheme illustrated for $g=2$ and $H=8$. Illustration from the original paper.</p>
+<img src="https://arxiv.org/html/2305.13245v3/images/gmq_architecture.png" style="display: block; max-width: 70%; height: auto; margin-inline: auto;">
+<p align="center"> Figure 0: Grouped query attention scheme illustrated for $g=2$ and $H=8$. Illustration from the original paper.</p>
 
 
 
@@ -233,7 +234,7 @@ Then inside two nested loops — over blocks of $Q$ and $K,V$ — the attention,
 
 $$\mathbf O_{ij}= \overbrace{\mathop{\mathrm{diag}}^{-1}}^{\text{rowwise div.}} \left(\underbrace{\sum_{j''=1}^{j} \overbrace{\mathop{\mathrm{rowsum}}}^{\text{horiz. sum}}\mathop{\mathbf{exp}}(\mathbf Q_{\char35 i} \mathbf K_{\char35 j''}^\mathbf{T} - \mathbf m_{ij} \mathbf{1})}_{\mathbf l_{ij}\text{ - ``denominator''}}\right)\ \underbrace{\displaystyle\sum_{j'=1}^j \left[\overbrace{\mathop{\mathbf{exp}}(\mathbf Q_{\char35 i} \mathbf K_{\char35 j'}^\mathbf{T} - \mathbf m_{ij}\mathbf{1})}^{\mathbf P_{ij'}} \mathbf V_{\char35 j'}\right]}_{\text{``numerator''}} \in \mathbb R^{B_Q\times d} \tag{6}$$
 
-where $\mathop{\mathbf{exp}}: \mathbb R^{B_Q\times B_{KV}} \rightarrow \mathbb R^{B_Q\times B_{KV}}$ exponentiates its input matrix's entries independently; $\mathbf l_{ij}\in \mathbb R^{B_Q}$ is the accumulated sum of block sums of exponents; $\mathbf m_{ij}=\displaystyle\max_{j^\ast\le j}\mathop{\mathrm{rowmax}}(\mathbf Q_{i} \mathbf K_{\char35 j^\ast}^\mathbf{T})\in \mathbb R^{B_Q}$ is the running rowmax up to block $\char35 j$; and $\mathbf 1 \equiv \mathbf 1_{1\times B_{KV}}$ is a row-vector of ones.
+where $\mathop{\mathbf{exp}}: \mathbb R^{B_Q\times B_{KV}} \rightarrow \mathbb R^{B_Q\times B_{KV}}$ exponentiates its input matrix's entries independently; $\mathbf l_{ij}\in \mathbb R^{B_Q}$ is the accumulated sum of block sums of exponents; $\mathbf m_{ij}=\displaystyle\max_{j^\ast\le j}\mathop{\mathrm{rowmax}}(\mathbf Q_{\char35 i} \mathbf K_{\char35 j^\ast}^\mathbf{T})\in \mathbb R^{B_Q}$ is the running rowmax up to block $\char35 j$; and $\mathbf 1 \equiv \mathbf 1_{1\times B_{KV}}$ is a row-vector of ones.
 
 > The intuition behind this formula can be built upon parallels made with [**Eq. (5)**](#lazy-attention): the left term in the formula represents the denominator (in vector form), while the sum on the right represents the updatable attention sum in matrix form.
 
@@ -302,11 +303,22 @@ PagedAttention prefers small pages (e.g., 16 tokens) to minimize internal fragme
 
 ### Complexity and Speedups
 
-<a id="FA2-intensity-analysis"></a>
+<a id="fa2-intensity-analysis"></a>
 
 While the algorithm still keeps quadratic computation complexity _wrt. length of a sequence_ $\mathcal{O}(t(t_0+t)d)$, FlashAttention significantly speeds up computations and reduces HBM access.
 
-Combined with [GQA](#gqa) ($g>1$), batched inference and speculative decoding ($B_Q>1$), and $t_0+t \approx T_{KV} B_{KV} =: L_{KV}$, the algorithm yields the following arithmetic intensity:
+<details>
+  <summary>
+    <b>Notation convention</b> ($\mathrel{\approx:}$)
+    <span class="icon"></span>
+  </summary>
+
+> Tiling (and later paging or block-sparse masking) operates on whole blocks of size $B_{KV}$, so the actual block-aligned span $L_{KV} := T_{KV} B_{KV}$ only approximates the raw sequence length $t_0+t$ (for instance, when the final block is still being filled). Here $\mathrel{\approx:}$ denotes redefining $t_0+t$ by this block-aligned proxy while preserving its meaning as effective KV context length throughout the derivations that follow.
+
+</details>
+<p>
+
+Combined with [GQA](#gqa) ($g>1$), batched inference and speculative decoding ($B_Q>1$), and $t_0+t \mathrel{\approx :} T_{KV} B_{KV} =: L_{KV}$, the algorithm yields the following arithmetic intensity:
 
 $$\alpha \propto \frac{\overbrace{B_Q \  b \  T_Q \  L_{KV} \  d}^{\text{FA-2 attn.}} \ \ \ \ \ +\ \ \ \overbrace{b \  T_Q B_Q d^2 (1+g^{-1})}^{\text{projections}}}{\underbrace{\underbrace{g^{-1} \  b \  T_Q \  L_{KV} \  d}_{\text{KV Cache blocks}} + \underbrace{b \  T_Q B_{Q} \  d}_{Q \rightarrow O \text{ blocks}}}_{\text{FA-2 attn. throughput}} + \underbrace{d^2 (1+g^{-1})}_{\text{proj. weights}}}$$
 
@@ -337,7 +349,8 @@ Even though FA removes the $\mathcal{O}(L^2)$ memory wall by never materialising
 
 Even if hardware optimizations allow us to compute exact attention at 128k–1M tokens, long contexts introduce a second, representational bottleneck: standard positional encodings break down out-of-distribution, and softmax probability mass dilutes across hundreds of thousands of tokens. Addressing these issues requires revisiting how position is injected into attention (**RoPE** and **LongRoPE**) and understanding the structural role of **Attention Sinks**.
 
-> **Why long-context retrieval is hard:** In principle, exact attention lets a query attend to any past token in the KV cache. In practice, models are stress-tested with **Needle-in-a-Haystack (NIAH) (passkey retrieval)** benchmarks — for example, burying *"The secret passkey is ..."* deep inside *128k* tokens of unrelated text and asking for it at the end. While modern long-context models now nail simple single-passkey lookups within their trained window, accuracy still degrades sharply extrapolating past pretraining length, reasoning over multiple scattered facts buried in the middle of dense text (e.g., **RULER**), or aggressively pruning the KV cache — making NIAH a standard test for both RoPE extensions (e.g. LongRoPE) and sparse attention. _Both [Quest](#quest) and [SeerAttention-R](#seerattention-r) use passkey / NIAH / RULER benchmarks to prove their query-aware block selection doesn't drop critical tokens._
+> **Why long-context retrieval is hard:** In principle, exact attention lets a query attend to any past token in the KV cache. In practice, models are stress-tested with **Needle-in-a-Haystack (NIAH) (passkey retrieval)** benchmarks — for example, burying *"The secret passkey is 123456789"* deep inside *128k* tokens of unrelated text and asking for it at the end. While modern long-context models now nail simple single-passkey lookups within their trained window, accuracy still degrades sharply when extrapolating past pretraining length, reasoning over multiple scattered facts buried in the middle of dense text (e.g., **RULER**), or aggressively pruning the KV cache — making NIAH a standard test for both RoPE extensions (e.g. LongRoPE) and sparse attention. 
+> _Both [Quest](#quest) and [SeerAttention-R](#seerattention-r) use passkey / NIAH / RULER benchmarks to prove their query-aware block selection doesn't drop critical tokens._
 
 ## Positional Embeddings
 
@@ -393,7 +406,9 @@ $$\displaystyle\left\lVert \mathbf R^\mathbf{T}_{\theta_k h}\left( \begin{bmatri
 
 Since each such rotation matrix acts on an individual pair of coordinates, the whole action of them together can be represented by their diagonal composition:
 
-$$\mathbf R_{\Theta, h} = \mathop{\mathrm{diag}}[\mathbf R_{\theta_1 h}, \dots, \mathbf R_{\theta_{d/2} h}] \in \mathbb R^{d\times d}$$
+<a id="eq-8"></a> <a id="rotary-op-def-eq"></a>
+
+$$\mathbf R_{\Theta, h} = \mathop{\mathrm{diag}}[\mathbf R_{\theta_1 h}, \dots, \mathbf R_{\theta_{d/2} h}] \in \mathbb R^{d\times d} \tag{8}$$
 
 This matrix is orthogonal (independent pairs of rows and columns) and rotates each $k$-th pair of coordinates of the $\mathbf{p}$ vector. Hence it preserves norms and angles:
 
@@ -434,7 +449,6 @@ $$\lVert \mathbf p_{t-h}\mathbf W_Q - \mathbf p_{s-h}\mathbf W_K\rVert \equiv \l
 </details>
 
 
-
 <div style="break-after: page;"></div>
 
 ### RoPE
@@ -446,14 +460,64 @@ $$\lVert \mathbf p_{t-h}\mathbf W_Q - \mathbf p_{s-h}\mathbf W_K\rVert \equiv \l
 > RoPE naturally incorporates relative position information through rotation matrix ($R_{\Theta,t-s}^T$) product instead of altering terms in the expanded formulation of additive position encoding when applied with self-attention"
 > _**Su et al., 2021**_
 
+
+<a id="eq-9"></a> <a id="rope-single-query-key"></a>
+
 Applying RoPE to self-attention in softmax for tokens $\tau_t, \tau_s$ as above, one obtains:
 
-$$\mathbf q_t \mathbf k_s^\mathbf{T} = (\mathbf e_t \mathbf W_Q) \underbrace{\mathbf R_{\Theta,t}^\mathbf{T}\mathbf R_{\Theta,s}}_{\text{applied after projection}}(\mathbf e_s\mathbf W_K)^\mathbf{T} = \mathbf e_t \mathbf W_Q \mathbf R_{\Theta,t-s}^\mathbf{T}\mathbf W_K^\mathbf{T} \mathbf e_s^\mathbf{T}$$
+$$\mathbf q_t \mathbf k_s^\mathbf{T} = (\mathbf e_t \mathbf W_Q) \underbrace{\mathbf R_{\Theta,t}^\mathbf{T}\mathbf R_{\Theta,s}}_{\text{applied after projection}}(\mathbf e_s\mathbf W_K)^\mathbf{T} = \mathbf e_t \mathbf W_Q \mathbf R_{\Theta,t-s}^\mathbf{T}\mathbf W_K^\mathbf{T} \mathbf e_s^\mathbf{T} \tag{9}$$
 
 Obviously, in such a formulation, relative position information injected into attention scores is invariant wrt. any index and depends only on the offset $o=t-s$.
 
 > _**Note:** The_ $\mathbf R_{\Theta,\cdot}$ _matrix, referred to as a **rotary matrix** in the paper, was introduced in the proof above._
 
+
+#### Formal description of the rotary operator
+
+Given one token $\tau_i$, it's projection (either query or key) onto $\mathbb R^{1 \times d_{\text{head}}}$ (shorthanded as $\mathbb R^{1 \times d}$)  is transformed by one such operators $\mathbf R_{\Theta,i}$, which is picked up from an indexed tuple of such operators by index $i$ — one from logical position indices $\{p_1,.., i,...,p_L\}$:
+
+$$\left(\mathbf R_{\Theta, p_1}^\mathbf{T},\; \mathbf R_{\Theta, p_2}^\mathbf{T},\; \dots,\; \mathbf R_{\Theta, p_L}^\mathbf{T}\right) \in SO(d)^L$$
+
+<!-- where $\mathbf{R}_{\Theta, \cdot}: \mathbb R^{1\times d} \rightarrow \mathbb R^{1 \times d}$ -->
+
+Each corresponds to sending token's projection vector into a new basis, depending on it's position index, by rotating pairs of coordinates, and each acts differently, according to the formula in [**Eq. 8**](#rotary-op-def-eq): the speed of such rotation is proportional to the token's index $i$. This is written as 
+
+<a id="rope-single-token"></a>
+
+$$\mathop{\mathrm{RoPE}}_i(\cdot):=\mathbf R_{\Theta, i}^\mathbf{T} \in SO(d)$$
+
+> _Note: Transposition is necessary to agree with the denotation introduced above, which takes into account row-like nature of vectors in this post._
+
+<a id="eq-10"></a> <a id="rope-multiple-tokens"></a>
+
+Things complicate when the whole action of RoPE is considered on the sequence of tokens (of length $L$): since mapping rules differ depending on just token's index — that is row indices — it cannot be represented as a matrix. RoPE leaves each row subspace invariant and simply rotates the basis inside row $i$ by $\mathbf{R}_{\Theta, i}^\mathbf{T}$ independently, which is written as direct operators sum:
+
+$$\mathrm{RoPE}_{\mathbf p}(\mathbf X) := \left(\bigoplus_{r=1}^L \mathbf R_{\Theta, p_r}^\mathbf{T}\right)(\mathbf X) = \begin{bmatrix} \mathbf x_1 \mathbf R_{\Theta, p_1}^\mathbf{T} \\ \vdots \\ \mathbf x_L \mathbf R_{\Theta, p_L}^\mathbf{T} \end{bmatrix} \in \mathbb R^{L \times d} \tag{10}$$
+
+<div style="break-after: page;"></div>
+
+##### Complex form of RoPE
+
+<!-- Complex form of ROPE, but it's not necessary to pay attention to it since the L*d action of the operator I'm actually interested into can be described as below, in a fully sufficient way -->
+
+<a id="eq-8-star"></a> <a id="rope-complex-rotation"></a>
+
+If we further treat each diagonal $2\times2$ entry of the matrix representation of each $\mathbf R_{\Theta, i}$ as complex numbers, the $i$-th operator can be rewritten in the complex form as
+
+$$\mathbf R_{\Theta, i} = \mathop{\mathrm{diag}}[\overbrace{e^{\theta_1 i}, \dots, e^{\theta_{d/2} i}}^{\text{complex exponents}}] \in \mathbb C^{d/2\ \times\ d/2} \tag{8*}$$
+
+<a id="rope-complex-multiple-tokens"></a>
+
+and the whole action becomes a single Hadamard product with the phase matrix $(\mathbf \Phi_{\mathbf p})_{r,k} = e^{i \theta_k p_r} \in \mathbb C^{L \times (d/2)}$, where $\mathbf X_{\mathbb C}=\mathbf X\mathop{\mathrm{diag}}([1, i]^T \times d/2)$:
+
+$$\mathrm{RoPE}_{\mathbf p}(\mathbf X_{\mathbb C}) = \mathbf X_{\mathbb C} \odot \mathbf \Phi_{\mathbf p} \tag{10*}$$
+
+
+
+<a id="eq-9-star"></a> <a id="rope-matrix-query-keys"></a>
+And the joint operation, as described in the [**Eq. 9**](#rope-single-token), applied to the <u>sequence</u> of query and key tokens packed into complex matrices $\mathbf Q_{\mathbb C}$ and $\mathbf K_{\mathbb C}$ can be denoted as:
+
+$$\mathbf Q\mathbf K^\mathbf{T} = \mathrm{Re}\left[\left(\mathbf Q_{\mathbb C} \odot \mathbf\Phi_{\mathbf p_Q}\right)\left(\mathbf K_{\mathbb C} \odot \mathbf\Phi_{\mathbf p_K}\right)^{\dagger}\right] \quad \in \mathbb R^{L\times L} \tag{9*}$$
 
 
 
@@ -503,9 +567,23 @@ Attention Sinks are especially important in KV cache reduction techniques (slidi
 
 # Sparse Attention
 
-Block-sparse decoding methods — both **Quest** and **SeerAttention-R** — restrict the softmax computation to only thetop-Kselected pages or blocks respectively.
+Block-sparse decoding methods — both **Quest** and **SeerAttention-R** — restrict the softmax computation to only the top-K selected pages or blocks respectively.
 
-**Motivation:** previous works demonstrated that a small portion of critical tokens dominates attention scores (which, however, depends strongly on the current query — see [Quest](#quest)). In other words, **attention is inherently sparse**. With context windows extended up to 1-2M tokens ([LongRoPE](#longrope)), efficient long-context inference requires skipping irrelevant KV cache blocks rather than streaming the entire cache from HBM.
+**Motivation** 
+
+Previous works demonstrated that a small portion of critical tokens dominates attention scores (which, however, depends strongly on the current query — see [Quest](#quest)) _(and confirmed by authors of both papers overviewed in this section)_. In other words, **attention is inherently sparse**. With context windows extended up to 1-2M tokens ([LongRoPE](#longrope)), efficient long-context inference requires skipping irrelevant KV cache blocks rather than streaming the entire cache from HBM. 
+
+Additionally, as shown in [**Autoregressive KV Cache**](#autoregressive-kv-cache), at decoding step $s \in \{1, \dots, t\}$ the model attends to $t_0 + s$ cached tokens, so both attention FLOPs and KV-cache HBM reads grow **linearly per token**, summing to a **quadratic total cost** over $t$ generated reasoning tokens (with [**GQA**](#gqa) reducing KV-cache memory traffic by a constant factor $g$, while leaving the quadratic scaling intact).
+
+**Block-sparse decoding** mitigates this bottleneck by splitting each decoding step into two stages: 
+1. lightweight **block selection** (scoring every cached KV block to pick the Top-$\mathcal{K}$)
+2. **sparse attention** computed only over those selected blocks.
+
+Under a **fixed token budget** ($\mathcal{K} B_{KV}$ tokens), sparse attention itself drops to $\mathcal{O}(1)$ per token and $\mathcal{O}(t)$ in total—leaving only the block-selection scan, which shrinks the remaining quadratic coefficient (stage 2) by a factor of $B_{KV}$ (e.g., $16\times$ in Quest or $64\times$ in SeerAttention-R). Under a **constant sparsity ratio** $\rho$, total cost remains $\mathcal{O}(\rho t^2)$, scaled down proportionally to the kept fraction.
+
+
+
+
 
 ## Quest
 Introduced in ["Query-Aware Sparsity for Efficient Long-Context LLM Inference" (Jiaming Tang et al., 2024)](https://arxiv.org/abs/2406.10774), **Quest** is a heuristic, training-free sparse attention algorithm that selects relevant KV cache **pages** for a given query based on an upper-bound estimation of attention scores for each page.
@@ -514,7 +592,7 @@ Introduced in ["Query-Aware Sparsity for Efficient Long-Context LLM Inference" (
 >
 > _**Jiaming Tang et al., 2024**_
 
-The algorithm consists of two stages performed during **decoding** (assuming $B_Q=1$):
+The algorithm performs two stages outlined above during **decoding** (assuming $B_Q=1$) as follows:
 
 1. **Criticality estimation (upper-bound page scoring):** Quest estimates the criticality of pages by performing element-wise product between the current Query vector $\mathbf q_t$ and both Min Key and Max Key channelwise vectors in each KV cache page. Quest gets the sum of the per-channel maximal value for each page as the page criticality estimation.
 
@@ -527,7 +605,7 @@ The algorithm consists of two stages performed during **decoding** (assuming $B_
 
     Let's denote min and max vectors as:
 
-    $$\forall p\in \text{KV Cache pages}: p\mapsto (\mathbf m^p := \min_{j \in p}\mathbf k_j,\ \mathbf{M}^p := \max_{j \in p}\mathbf k_j)$$
+    $$\forall p\in \text{KV Cache pages}: \ p\mapsto \ \mathbf m^p :=  \mathop{\mathbf{min}}\limits_{j \in p}\mathbf k_j,\ \mathbf{M}^p :=  \mathop{\mathbf{min}}\limits_{j \in p}\mathbf k_j \ \in R^{T_{KV} \times d_{\text{head}}}$$
 
     Because coordinates of the current query vector $\mathbf q_t$ can be negative, multiplying element-wise by both bounds and taking the per-channel maximum guarantees an upper bound on the highest possible attention logit inside page $p$:
 
@@ -545,7 +623,7 @@ In the **long-context regime**, Quest does **not** actually increase attention's
 
 $$\frac{T_{KV} + B_{KV}\mathcal K_U}{L_{KV}} = \frac{1}{B_{KV}} + \frac{\mathcal K_U}{T_{KV}}$$
 
-*(and total attention FLOPs by* $\frac{1}{B_{KV}} + \frac{\mathcal K}{T_{KV}}$), which also pushes the weight-bound vs. KV-cache-bound crossover far further out into the long-context regime than dense [FlashAttention-2](#fa2-intensity-analysis).
+*(and total attention FLOPs by* $\frac{1}{B_{KV}} + \frac{\mathcal K}{T_{KV}}$*), which also pushes the weight-bound vs. KV-cache-bound crossover far further out into the long-context regime than dense [FlashAttention-2](#fa2-intensity-analysis)*.
 
 <details>
   <summary>
@@ -585,8 +663,10 @@ $$\alpha \propto B_Q g \cdot \frac{T_{KV} + B_{KV}\mathcal K}{T_{KV} + B_{KV}\ma
 </details>
 <p>
 
+<a id = "quest-flaws"></a>
+
 This highlights two fundamental limitations of Quest:
-1) Under [GQA](#gqa), independent per-head page selection incurs the $\mathcal K_U / \mathcal K$ union penalty in HBM reads. It drops because $g$ query heads sharing one physical KV head independently pick different Top-K pages, forcing the kernel to load the **union** of their pages (of size $\mathcal K_U \in [\mathcal K, \min(T_{KV}, g\mathcal K)]$) from HBM.
+1) Under [GQA](#gqa), independent per-head page selection incurs the $\mathcal K_U / \mathcal K$ union penalty in HBM reads. Arithmetic intensity drops because $g$ query heads sharing one physical KV head independently pick different Top-K pages, forcing the kernel to load the **union** of their pages (of size $\mathcal K_U \in [\mathcal K, \min(T_{KV}, g\mathcal K)]$) from HBM.
 2) Channel-wise min/max box is a **loose, training-free heuristic** — a single outlier token or channel in a page inflates $U_p$ and causes false positives. [SeerAttention-R](#seerattention-r) directly addresses both by replacing the heuristic with a learned `AttnGate` that pools query heads per GQA group into one unified block mask.
 
 
@@ -663,10 +743,62 @@ class QuestSparseAttention(TritonAttentionImpl):
 <div style="break-after: page;"></div>
 
 ## SeerAttention-R
-Trains AttnGate-s to catch the most important KV blocks corresponding to model's actual activations of KV cache.
+
+Introduced in [Yizhao Gao et al., 2025](https://arxiv.org/abs/2506.08889), **SeerAttention-R** is a sparse attention framework designed to speed up long decoding in reasoning models using a lightweight, self-distilled gating adapter. <u>These gates are trained to catch the most important KV blocks corresponding to model's actual activations of KV cache.</u> The new framework directly refines the architecture of [SeerAttention](https://arxiv.org/abs/2410.13276), specialised on prefill, for autoregressive decoding. 
+<!-- > "*SeerAttention* was originally designed to improve *prefill* efficiency by <u>selectively activating important attention blocks through a lightweight, self-distilled attention gating mechanism at post-training time</u>. _SeerAttention-**R**_ retains the core design of self-ditilled attention sparsity and introduces modifications to support efficient decoding... [it]" -->
+> "SeerAttention-R can be integrated into any standard transformer-based pretrained model by adding the learnable gate to the attention layer, without fine-tuning original model parameters."
+> **Yizhao Gao et al.**
+
+
+Fixes Quests flaw (<a id = "quest-flaws"></a>) under GQA ...
 ### Original Seer Attention
-Concentrates on prefilling (thus B_Q>1), while -R concentrates on decoding (B_Q=1)
-### 1.
+
+### Architecture 
+
+#### Attention Gates
+**Attention Gate (AttnGate)** is a core architectural element, that dynamically activates sparse blocks in attention computation for efficient long-context prefilling (a) or decoding (b), as described on the figure below. 
+
+<img  style="display: block; max-width: 70%; height: auto; margin-inline: auto;" src="https://github.com/microsoft/SeerAttention/raw/main/assets/seerattention-r.png">
+
+The inputs are tensors Q and K before positional embeddings, denoted as $\mathbf K_{\text{nope}}, \mathbf Q_{\text{nope}}$. These tensors - K and, in case of **SeerAttention**, Q - are compressed (pooled) in the sequence dimension per block number of tokens. The tensors are then passed through two newly added linear layers, which serve as learnable parameters in the AttnGate. <u>The major difference between SeerAttention and **-R** is that the former compresses tensor Q, while the latter doesn't</u> (in order to accomodate autoregressive decoding process with $B_Q := 1\equiv T_Q$).
+
+> Since the number of heads is kept untouched in K branch of AttnGate, the final output of AttnGate will be key-value heads, achieving a **shared decision of sparsity in a group**, which directly fixes [one of Quest flaws](#quest-flaws).
+
+With the following <u>in-gate</u> positional embeddings (see [**RoPE**](#rope)), matrix-multiplication and softmax operation similar to standard attention, the AttnGate then generates the 2D block-level attention score estimation. Based on the output, we can selectively activate blocks with higher scores while skipping the rest (_"sparsification"_).
+
+> Positional embeddings: Given that the branch is compressed along the sequence dimension, the position index is assigned to the initial token of each block. In our experiment, we found that the use of positional embedding in AttnGate can consistently achieve better accuracy compared to the design without positional embedding.
+
+
+<details>
+  <summary>
+    <b>Formal description</b>
+    <span class="icon"></span>
+  </summary>
+
+_AttnGate_ in **SeerAttention-R** operates on a given ($\char35 \gamma$-th out of $G$) query group $\mathbf Q_{\text{nope}}  \leftarrow \mathbf Q^{\char35 \gamma}_{\text{nope}} = [\mathbf Q^{\char35 \gamma : 1}_{\text{nope}},...,\mathbf Q^{\char35 \gamma : g}_{\text{nope}}] \in \mathbb R^{g \times B_Q \times d_{\text{head}}}$ and corresponding key head $\mathbf K_{\text{nope}} \leftarrow \mathbf K^{\char35 \gamma}_{\text{nope}}$, with $B_Q\equiv 1$:
+
+<!-- Here i is used to reflect FA2 notation tradition, while t can be used instead (right?)-->
+
+$$\mathbf Q_{\text{gate}}\equiv \mathbf Q_{\text{gate}}(i)  =\overbrace{ \mathop{\mathrm{RoPE}} (\underbrace{\mathbf W_{\text{gate}}^{Q}}_{d_{\text{gate}} \times (g \cdot d_{\text{head}}) } \mathop{\mathrm{reshape}}\limits_{(g\cdot d_{head}) \times 1} \underbrace{\mathbf Q_{\text{nope}, i}}_{g\times 1 \times d_{\text{head}}})}^{\text{original paper notation}} \equiv \overbrace{\mathbf Q^{\text{reshap.}}_{\text{nope}}  \mathbf W_{\text{gate}}^Q   \mathbf R^T_{\Theta_{\text{gate}}, i} \ \in \mathbb R^{T_Q \times d_{\text{gate}}}}^{\text{fixed not.: operators are transposed and act on the right}} $$
+
+$$\mathbf K_{\text{gate}} = \mathop{\mathrm{RoPE}} \left(\mathbf W_{\text{gate}}^K \mathop{\mathrm{concat}}  [\underbrace{\mathop{\mathbf{max}}(\mathbf K_{\text{nope}}), \mathop{\mathbf{min}}(\mathbf K_{\text{nope}}), \mathop{\mathbf{avg}}(\mathbf K_{\text{nope}})}_{\text{channel-wise pooling over blocks }B_{KV}\times d_{\text{head}}}] \right) \equiv \mathbf K^{\text{pool.}}_{\text{nope}}  \mathbf W_{\text{gate}}^K   \mathbf R^T_{\Theta, \circ} \in \mathbb R^{T_{KV}\times d_{\text{gate}}}$$
+
+where $\mathbf Q^{\text{gr.}}_{\text{nope}} \in \mathbb R^{g \times B_Q \times d_{\text{head}}}$ - a tensor of query-projections from one group sharing same K and V heads, which is then reshaped into form $(g\cdot d_{\text{head}}) \times B_Q \equiv (g\cdot d_{\text{head}}) \times 1$, further fed to aggregation operator $\mathbf W^Q_{\text{gate}}\in \mathbb R^{(g\cdot d_{head}) \times d_{\text{gate}}}$, which allows to use identical attention sparsity choices; and pooling operations $\mathbf{min, max, avg}$ are defined as follows:
+
+$$ \mathbb R^{T \times C} \ni \mathop{\mathbf{pool}}(\mathbf X) = (\mathop{\mathrm{pool}(\mathbf X_{B\cdot i: B\cdot (i+1), \ c})})_{i, c}^{T,C}, \ \ X \in \mathbb R^{L \times C}, \mathop{\mathrm{pool}}\in \{\mathop{\mathrm{min, max, avg}}\} $$
+
+which are then concatenated and fed to $\mathbf W^K_{\text{gate}} \in \mathbb R^{T_{KV} \times 3d_{\text{gate}}}$. RoPE is defined by block-diagonal operator $\mathbf R_{\Theta_{\text{gate}}, }$ [as before](#rope), where set of frequencies is $\Theta_{\text{gate}} = \{\theta_k\}_{k=1}^{d_{\text{gate}}/2}$.
+
+Finally, score indices are determined by feeding Q and K outputs to the standard attention formula ([**Eq. 0**](#eq-0)).
+
+In total there are $G$ such gates, and correspondingly $2G$ trainable weight matrices $\mathbf W^Q_{\text{gate}},\mathbf W^K_{\text{gate}}$.
+</details>
+<p>
+
+**In the distillation process**, the AttnGate are trained to mimic the 2D block sparse distribution using the ground truth generated by the original pretrained model. This self-distillation training is efficient as the original model weights are frozen. In this way, it brings accurate sparse attention to pretrained full-attention models without costly fine-tuning or pre-training. Powered by customized block-sparse flash attention kernels, SeerAttention achieves supreme accuracy-efficiency tradeoff in downstream long-context benchmarks
+
+####
+###
 ### Inference
 -R only updates its K Compression Cache once every B_K = 64 newly generated tokens, and always forces the last incomplete KV block to be selected so recent tokens are never missed.
 
